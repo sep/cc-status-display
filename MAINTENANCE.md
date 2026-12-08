@@ -72,6 +72,27 @@ features.
 - **Risk:** very low — cJSON is one of the most stable C libraries
   there is.
 
+### `espressif/mqtt` (esp-mqtt client, wire v1.5 remote link)
+
+- **Currently pinned to:** `^1`
+- **Pinned in:** `main/idf_component.yml`
+- **Watch:** <https://components.espressif.com/components/espressif/mqtt>
+  and <https://github.com/espressif/esp-mqtt/releases>
+- **Context:** esp-mqtt lived inside ESP-IDF through v5.x; v6.0 moved
+  it to the component registry under the name `mqtt` (not `esp-mqtt`
+  — that namespace/name doesn't exist). Same code, same
+  `mqtt_client.h` API. Risk is low; Espressif maintains it as part of
+  the IDF protocol stack.
+- **Used by:** `main/mqtt_link.cpp` only, and only when
+  `CONFIG_CC_MQTT_LINK=y` (default y, under `CC_REMOTE_LINK`). The
+  surfaces we touch: `esp_mqtt_client_config_t` (nested-struct layout
+  changed once already between IDF 4.x→5.x — watch it on major
+  bumps), the event loop ids, and
+  `broker.verification.certificate` for the instance-CA pin.
+- **Bump procedure:** edit `idf_component.yml`, rebuild, then run the
+  FIRMWARE.md §8 v1.5 test recipe against a real broker (the bridge
+  repo's `tools/broker/smoke.sh` stands one up).
+
 ### `esp-web-tools` (browser flasher)
 
 - **Currently pinned to:** `10.2.1`

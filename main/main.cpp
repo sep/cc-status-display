@@ -4,12 +4,17 @@
 // Architecture overview:
 //
 //   serial_reader_task  ──reads NDJSON──▶  handle_line()
+//   ssh_tunnel task     ──reads NDJSON──▶  handle_line()   (one SSH channel per bridge;
+//                                                            replies routed back per channel)
+//   esp-mqtt task       ──reads NDJSON──▶  handle_line()   (one topic suffix per bridge;
+//                                                            replies routed back per suffix)
 //                                              │
 //                                              ├─ apply_state_update()    (mutates g_clients[slot])
 //                                              ├─ handle_ping()           (writes pong reply)
 //                                              ├─ handle_resync()         (writes per-slot state)
-//                                              ├─ handle_configure()      (validates → swaps driver → NVS)
-//                                              └─ handle_identify()       (sets g_identify_until_us)
+//                                              ├─ handle_configure()      (validates → swaps driver
+//                                              → NVS) └─ handle_identify()       (sets
+//                                              g_identify_until_us)
 //
 //   render loop (in app_main)
 //        │
@@ -31,15 +36,19 @@
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "font5x7.h"
+#include "mqtt_link.h"
+#include "remote_link.h"
+#include "sdkconfig.h"
+#include "ssh_tunnel.h"
 #include <esp_app_desc.h>
+#include <esp_err.h>
 #include <esp_log.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <esp_timer.h>
-#include <esp_err.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <nvs.h>
 #include <nvs_flash.h>
 
@@ -58,15 +67,15 @@ static const char *TAG = "claude-status";
 static constexpr int MAX_PANELS = 4;
 
 // Compile-time defaults used on very first boot (no NVS record yet).
-static constexpr int      DEFAULT_PANEL_COUNT  = 1;
-static constexpr int      DEFAULT_FIRST_ID     = 1;
-static constexpr uint16_t DEFAULT_PANEL_WIDTH  = 64;
+static constexpr int DEFAULT_PANEL_COUNT = 1;
+static constexpr int DEFAULT_FIRST_ID = 1;
+static constexpr uint16_t DEFAULT_PANEL_WIDTH = 64;
 static constexpr uint16_t DEFAULT_PANEL_HEIGHT = 32;
 
 // Current live layout.
-static int      g_panel_count  = DEFAULT_PANEL_COUNT;
-static int      g_first_id     = DEFAULT_FIRST_ID;
-static uint16_t g_panel_width  = DEFAULT_PANEL_WIDTH;
+static int g_panel_count = DEFAULT_PANEL_COUNT;
+static int g_first_id = DEFAULT_FIRST_ID;
+static uint16_t g_panel_width = DEFAULT_PANEL_WIDTH;
 static uint16_t g_panel_height = DEFAULT_PANEL_HEIGHT;
 
 // Each physical panel owns three possible slots: FULL, HALF_A (left 32 px),
@@ -74,7 +83,7 @@ static uint16_t g_panel_height = DEFAULT_PANEL_HEIGHT;
 // given panel — the most recently updated kind wins, the other is wiped.
 enum SlotKind : uint8_t { SLOT_FULL = 0, SLOT_HALF_A = 1, SLOT_HALF_B = 2 };
 static constexpr uint8_t SLOT_KIND_COUNT = 3;
-static constexpr int     TOTAL_SLOTS    = MAX_PANELS * SLOT_KIND_COUNT;
+static constexpr int TOTAL_SLOTS = MAX_PANELS * SLOT_KIND_COUNT;
 
 static inline int slot_index(uint8_t panel_idx, SlotKind kind) {
   return panel_idx * SLOT_KIND_COUNT + static_cast<int>(kind);
@@ -96,25 +105,50 @@ enum class Status : uint8_t {
 
 static const char *status_name(Status s) {
   switch (s) {
-    case Status::UNKNOWN:    return "unknown";
-    case Status::IDLE:       return "idle";
-    case Status::WORKING:    return "working";
-    case Status::THINKING:   return "thinking";
-    case Status::BLOCKED:    return "blocked";
-    case Status::COMPACTING: return "compacting";
-    case Status::ERROR:      return "error";
+  case Status::UNKNOWN:
+    return "unknown";
+  case Status::IDLE:
+    return "idle";
+  case Status::WORKING:
+    return "working";
+  case Status::THINKING:
+    return "thinking";
+  case Status::BLOCKED:
+    return "blocked";
+  case Status::COMPACTING:
+    return "compacting";
+  case Status::ERROR:
+    return "error";
   }
   return "?";
 }
 
 static bool parse_status_string(const char *s, Status *out) {
   if (!s) return false;
-  if (strcmp(s, "idle")       == 0) { *out = Status::IDLE;       return true; }
-  if (strcmp(s, "working")    == 0) { *out = Status::WORKING;    return true; }
-  if (strcmp(s, "thinking")   == 0) { *out = Status::THINKING;   return true; }
-  if (strcmp(s, "blocked")    == 0) { *out = Status::BLOCKED;    return true; }
-  if (strcmp(s, "compacting") == 0) { *out = Status::COMPACTING; return true; }
-  if (strcmp(s, "error")      == 0) { *out = Status::ERROR;      return true; }
+  if (strcmp(s, "idle") == 0) {
+    *out = Status::IDLE;
+    return true;
+  }
+  if (strcmp(s, "working") == 0) {
+    *out = Status::WORKING;
+    return true;
+  }
+  if (strcmp(s, "thinking") == 0) {
+    *out = Status::THINKING;
+    return true;
+  }
+  if (strcmp(s, "blocked") == 0) {
+    *out = Status::BLOCKED;
+    return true;
+  }
+  if (strcmp(s, "compacting") == 0) {
+    *out = Status::COMPACTING;
+    return true;
+  }
+  if (strcmp(s, "error") == 0) {
+    *out = Status::ERROR;
+    return true;
+  }
   return false;
 }
 
@@ -123,27 +157,31 @@ static bool parse_status_string(const char *s, Status *out) {
 // ======================================================================
 
 struct ClientSnapshot {
-  bool     pinned               = false;
-  Status   state                = Status::UNKNOWN;
-  int64_t  state_changed_at_us  = 0;
-  int64_t  last_line_at_us      = 0;
-  int      subagent_count       = 0;
-  int      tasks_active         = 0;  // pending + in_progress in the session's plan
-  int      tasks_completed      = 0;  // tasks marked done this session
-  char     last_event[32]       = {0};
+  bool pinned = false;
+  Status state = Status::UNKNOWN;
+  int64_t state_changed_at_us = 0;
+  int64_t last_line_at_us = 0;
+  int subagent_count = 0;
+  int tasks_active = 0;     // pending + in_progress in the session's plan
+  int tasks_completed = 0;  // tasks marked done this session
+  char last_event[32] = {0};
 };
 
-static ClientSnapshot    g_clients[TOTAL_SLOTS];
-static SemaphoreHandle_t g_mutex          = nullptr; // guards g_clients, runtime config vars, g_identify_until_us, g_blocked_ack_active
-static SemaphoreHandle_t g_driver_mutex   = nullptr; // guards g_driver during swap
-static Hub75Driver      *g_driver         = nullptr;
-static int64_t           g_identify_until_us = 0;    // 0 = no identify pending; else esp_timer_get_time deadline
-static bool              g_blocked_ack_active = false;
-static volatile int64_t  g_last_rx_us         = 0;    // most recent serial-byte arrival; drives render_conn_dot
-static volatile int64_t  g_last_activity_us   = 0;    // most recent state-change or ack press; drives screensaver
+static ClientSnapshot g_clients[TOTAL_SLOTS];
+static SemaphoreHandle_t g_mutex =
+    nullptr;  // guards g_clients, runtime config vars, g_identify_until_us, g_blocked_ack_active
+static SemaphoreHandle_t g_driver_mutex = nullptr;  // guards g_driver during swap
+static Hub75Driver *g_driver = nullptr;
+static int64_t g_identify_until_us =
+    0;  // 0 = no identify pending; else esp_timer_get_time deadline
+static bool g_blocked_ack_active = false;
+static volatile int64_t g_last_rx_us =
+    0;  // most recent serial-byte arrival; drives render_conn_dot
+static volatile int64_t g_last_activity_us =
+    0;  // most recent state-change or ack press; drives screensaver
 static constexpr int64_t SCREENSAVER_TIMEOUT_US = 5LL * 60LL * 1'000'000LL;  // 5 minutes
-static constexpr int     SCREENSAVER_DIM_NUM     = 1;
-static constexpr int     SCREENSAVER_DIM_DEN     = 10;                       // 10% of bright
+static constexpr int SCREENSAVER_DIM_NUM = 1;
+static constexpr int SCREENSAVER_DIM_DEN = 10;  // 10% of bright
 
 // AFK = forced-screensaver state. Two independent triggers ORed into
 // the screensaver flag in the render loop:
@@ -158,7 +196,7 @@ static constexpr int     SCREENSAVER_DIM_DEN     = 10;                       // 
 //                  catches "Pause subscription" tray clicks, bridge
 //                  crashes, host sleep, and USB unplug with the same
 //                  dim/calm visual. Self-clears on the next byte.
-static bool              g_afk_manual = false;
+static bool g_afk_manual = false;
 static constexpr int64_t AFK_AUTO_THRESHOLD_US = 30LL * 1'000'000LL;
 // ESP-wide ack flag. Set by the ack button when at least one slot is BLOCKED.
 // Causes BLOCKED renders to render in a calm, non-strobing variant. Cleared
@@ -171,23 +209,26 @@ static constexpr int64_t AFK_AUTO_THRESHOLD_US = 30LL * 1'000'000LL;
 // set_pixel call translates to (vp.x0 + x, vp.y0 + y).
 // ======================================================================
 
-struct Viewport { int16_t x0, y0, w, h; };
+struct Viewport {
+  int16_t x0, y0, w, h;
+};
 
 // Forward decl — defined later alongside the shadow framebuffer. Declared
 // up here so the font / glyph helpers (which appear earlier in the file)
 // can call through it.
-static inline void put_pixel(Hub75Driver &d, int x, int y,
-                             uint8_t r, uint8_t g, uint8_t b);
+static inline void put_pixel(Hub75Driver &d, int x, int y, uint8_t r, uint8_t g, uint8_t b);
 
 static Viewport viewport_for(uint8_t panel_idx, SlotKind kind) {
-  const int16_t pw  = static_cast<int16_t>(g_panel_width);
-  const int16_t ph  = static_cast<int16_t>(g_panel_height);
+  const int16_t pw = static_cast<int16_t>(g_panel_width);
+  const int16_t ph = static_cast<int16_t>(g_panel_height);
   const int16_t px0 = static_cast<int16_t>(panel_idx * pw);
   switch (kind) {
-    case SLOT_FULL:   return {px0,                            0, pw,     ph};
-    case SLOT_HALF_A: return {px0,                            0, (int16_t)(pw / 2), ph};
-    case SLOT_HALF_B: return {static_cast<int16_t>(px0 + pw / 2),
-                                                              0, (int16_t)(pw / 2), ph};
+  case SLOT_FULL:
+    return {px0, 0, pw, ph};
+  case SLOT_HALF_A:
+    return {px0, 0, (int16_t)(pw / 2), ph};
+  case SLOT_HALF_B:
+    return {static_cast<int16_t>(px0 + pw / 2), 0, (int16_t)(pw / 2), ph};
   }
   return {px0, 0, pw, ph};
 }
@@ -212,9 +253,18 @@ static bool parse_client_id(const char *id, uint8_t *out_panel, SlotKind *out_ki
 
   *out_panel = static_cast<uint8_t>(n - g_first_id);
 
-  if (*p == '\0')                         { *out_kind = SLOT_FULL;   return true; }
-  if (*p == 'a' && *(p + 1) == '\0')      { *out_kind = SLOT_HALF_A; return true; }
-  if (*p == 'b' && *(p + 1) == '\0')      { *out_kind = SLOT_HALF_B; return true; }
+  if (*p == '\0') {
+    *out_kind = SLOT_FULL;
+    return true;
+  }
+  if (*p == 'a' && *(p + 1) == '\0') {
+    *out_kind = SLOT_HALF_A;
+    return true;
+  }
+  if (*p == 'b' && *(p + 1) == '\0') {
+    *out_kind = SLOT_HALF_B;
+    return true;
+  }
   return false;
 }
 
@@ -222,21 +272,52 @@ static bool parse_client_id(const char *id, uint8_t *out_panel, SlotKind *out_ki
 static void format_client_id(uint8_t panel_idx, SlotKind kind, char *out, size_t cap) {
   const int panel_num = g_first_id + panel_idx;
   const char suffix = (kind == SLOT_FULL) ? '\0' : (kind == SLOT_HALF_A ? 'a' : 'b');
-  if (suffix) snprintf(out, cap, "%d%c", panel_num, suffix);
-  else        snprintf(out, cap, "%d",   panel_num);
+  if (suffix)
+    snprintf(out, cap, "%d%c", panel_num, suffix);
+  else
+    snprintf(out, cap, "%d", panel_num);
 }
 
 // ======================================================================
-// Outgoing messages — write JSON replies back over USB-Serial-JTAG.
-// We hand-roll the JSON to avoid cJSON allocation churn in the hot path.
+// Outgoing messages — write JSON replies back to the ingress a request
+// arrived on: USB-Serial-JTAG when `to` is null, else that SSH channel
+// or MQTT bridge suffix. We hand-roll the JSON to avoid cJSON
+// allocation churn in the hot path.
 // ======================================================================
 
-static void write_json_line(const char *buf, int n) {
+// Where a line came from, so replies go back there. Built on the stack
+// of each ingress's line handler; valid only for the duration of the
+// call, exactly like the SshClient / MqttBridgeRef it wraps. Both
+// members null (or a null pointer) = USB.
+struct ReplyTo {
+  SshClient *ssh = nullptr;
+  MqttBridgeRef *mqtt = nullptr;
+};
+
+static SemaphoreHandle_t g_usb_tx_mutex = nullptr;  // serial task replies vs tunnel-task events
+static SemaphoreHandle_t g_reply_buf_mutex =
+    nullptr;  // static reply buffers: handle_line runs on every ingress task
+
+static void usb_write_line(const char *buf, size_t n) {
+  if (g_usb_tx_mutex && xSemaphoreTake(g_usb_tx_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  usb_serial_jtag_write_bytes(buf, n, pdMS_TO_TICKS(50));
+  if (g_usb_tx_mutex) xSemaphoreGive(g_usb_tx_mutex);
+}
+
+static void write_json_line(const ReplyTo *to, const char *buf, int n) {
   if (n <= 0) return;
-  usb_serial_jtag_write_bytes(buf, static_cast<size_t>(n), pdMS_TO_TICKS(20));
+  if (to && to->ssh) {
+    ssh_tunnel_write(to->ssh, buf, static_cast<size_t>(n));
+    return;
+  }
+  if (to && to->mqtt) {
+    mqtt_link_write(to->mqtt, buf, static_cast<size_t>(n));
+    return;
+  }
+  usb_write_line(buf, static_cast<size_t>(n));
 }
 
-static void send_pong(int64_t seq) {
+static void send_pong(int64_t seq, const ReplyTo *to) {
   // Snapshot the entire client table under the mutex first, then serialize
   // without holding the lock (JSON writes can take longer than the 10 ms
   // mutex budget, and the wire format doesn't need a consistent "now").
@@ -250,12 +331,14 @@ static void send_pong(int64_t seq) {
 
   const int64_t uptime_ms = esp_timer_get_time() / 1000;
   // Static so we don't burn 2 KB of serial_reader_task's stack every ping.
-  // Safe because send_pong only ever runs on that one task — handle_ping
-  // is called from handle_line which is called from serial_reader_task.
+  // handle_line now runs on the serial task AND the tunnel task, so the
+  // buffer is guarded by g_reply_buf_mutex for the build+write window.
   static char buf[2048];
-  int n = snprintf(buf, sizeof(buf),
-      "{\"type\":\"pong\",\"seq\":%lld,\"panel_count\":%d,\"first_id\":%d,\"clients\":{",
-      static_cast<long long>(seq), g_panel_count, g_first_id);
+  if (xSemaphoreTake(g_reply_buf_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  int n =
+      snprintf(buf, sizeof(buf),
+               "{\"type\":\"pong\",\"seq\":%lld,\"panel_count\":%d,\"first_id\":%d,\"clients\":{",
+               static_cast<long long>(seq), g_panel_count, g_first_id);
 
   bool first = true;
   for (uint8_t p = 0; p < g_panel_count; p++) {
@@ -266,38 +349,40 @@ static void send_pong(int64_t seq) {
       char id[8];
       format_client_id(p, static_cast<SlotKind>(k), id, sizeof(id));
       n += snprintf(buf + n, sizeof(buf) - n,
-          "%s\"%s\":{\"state\":\"%s\",\"subagent_count\":%d,"
-          "\"tasks_active\":%d,\"tasks_completed\":%d,"
-          "\"uptime_ms_at_change\":%lld}",
-          first ? "" : ",",
-          id,
-          status_name(cs.state),
-          cs.subagent_count,
-          cs.tasks_active,
-          cs.tasks_completed,
-          static_cast<long long>(cs.state_changed_at_us / 1000));
+                    "%s\"%s\":{\"state\":\"%s\",\"subagent_count\":%d,"
+                    "\"tasks_active\":%d,\"tasks_completed\":%d,"
+                    "\"uptime_ms_at_change\":%lld}",
+                    first ? "" : ",", id, status_name(cs.state), cs.subagent_count, cs.tasks_active,
+                    cs.tasks_completed, static_cast<long long>(cs.state_changed_at_us / 1000));
       first = false;
       if (n >= static_cast<int>(sizeof(buf)) - 64) break;  // guardrail
     }
   }
-  n += snprintf(buf + n, sizeof(buf) - n,
-      "},\"uptime_ms\":%lld}\n", static_cast<long long>(uptime_ms));
-  write_json_line(buf, n);
+  n += snprintf(buf + n, sizeof(buf) - n, "},");
+#ifdef CONFIG_CC_REMOTE_LINK
+  n += ssh_tunnel_json_summary(buf + n, sizeof(buf) - n);  // "tunnel":{…},
+#endif
+#ifdef CONFIG_CC_MQTT_LINK
+  n += mqtt_link_json_summary(buf + n, sizeof(buf) - n);  // "mqtt":{…},
+#endif
+  n += snprintf(buf + n, sizeof(buf) - n, "\"uptime_ms\":%lld}\n",
+                static_cast<long long>(uptime_ms));
+  write_json_line(to, buf, n);
+  xSemaphoreGive(g_reply_buf_mutex);
 }
 
-static void send_spontaneous_state_for(uint8_t panel_idx, SlotKind kind,
-                                       const ClientSnapshot &cs) {
+static void send_spontaneous_state_for(uint8_t panel_idx, SlotKind kind, const ClientSnapshot &cs,
+                                       const ReplyTo *to) {
   char id[8];
   format_client_id(panel_idx, kind, id, sizeof(id));
   char buf[256];
   const int n = snprintf(buf, sizeof(buf),
-      "{\"type\":\"state\",\"client\":\"%s\",\"state\":\"%s\","
-      "\"subagent_count\":%d,\"tasks_active\":%d,\"tasks_completed\":%d,"
-      "\"uptime_ms\":%lld}\n",
-      id, status_name(cs.state),
-      cs.subagent_count, cs.tasks_active, cs.tasks_completed,
-      static_cast<long long>(esp_timer_get_time() / 1000));
-  write_json_line(buf, n);
+                         "{\"type\":\"state\",\"client\":\"%s\",\"state\":\"%s\","
+                         "\"subagent_count\":%d,\"tasks_active\":%d,\"tasks_completed\":%d,"
+                         "\"uptime_ms\":%lld}\n",
+                         id, status_name(cs.state), cs.subagent_count, cs.tasks_active,
+                         cs.tasks_completed, static_cast<long long>(esp_timer_get_time() / 1000));
+  write_json_line(to, buf, n);
 }
 
 // ======================================================================
@@ -308,22 +393,30 @@ static void send_spontaneous_state_for(uint8_t panel_idx, SlotKind kind,
 
 static Hub75Config build_hub_cfg() {
   Hub75Config cfg{};
-  cfg.panel_width   = g_panel_width;
-  cfg.panel_height  = g_panel_height;
-  cfg.layout_cols   = g_panel_count;
-  cfg.layout_rows   = 1;
-  cfg.layout        = Hub75PanelLayout::HORIZONTAL;
-  cfg.scan_wiring   = Hub75ScanWiring::STANDARD_TWO_SCAN;
-  cfg.shift_driver  = Hub75ShiftDriver::GENERIC;
-  cfg.brightness    = 64;
+  cfg.panel_width = g_panel_width;
+  cfg.panel_height = g_panel_height;
+  cfg.layout_cols = g_panel_count;
+  cfg.layout_rows = 1;
+  cfg.layout = Hub75PanelLayout::HORIZONTAL;
+  cfg.scan_wiring = Hub75ScanWiring::STANDARD_TWO_SCAN;
+  cfg.shift_driver = Hub75ShiftDriver::GENERIC;
+  cfg.brightness = 64;
   cfg.double_buffer = true;
 
-  cfg.pins.r1 = BOARD_PINS.r1;  cfg.pins.g1 = BOARD_PINS.g1;  cfg.pins.b1 = BOARD_PINS.b1;
-  cfg.pins.r2 = BOARD_PINS.r2;  cfg.pins.g2 = BOARD_PINS.g2;  cfg.pins.b2 = BOARD_PINS.b2;
-  cfg.pins.a  = BOARD_PINS.a;   cfg.pins.b  = BOARD_PINS.b;
-  cfg.pins.c  = BOARD_PINS.c;   cfg.pins.d  = BOARD_PINS.d;
-  cfg.pins.e  = BOARD_PINS.e;
-  cfg.pins.clk = BOARD_PINS.clk; cfg.pins.lat = BOARD_PINS.lat; cfg.pins.oe = BOARD_PINS.oe;
+  cfg.pins.r1 = BOARD_PINS.r1;
+  cfg.pins.g1 = BOARD_PINS.g1;
+  cfg.pins.b1 = BOARD_PINS.b1;
+  cfg.pins.r2 = BOARD_PINS.r2;
+  cfg.pins.g2 = BOARD_PINS.g2;
+  cfg.pins.b2 = BOARD_PINS.b2;
+  cfg.pins.a = BOARD_PINS.a;
+  cfg.pins.b = BOARD_PINS.b;
+  cfg.pins.c = BOARD_PINS.c;
+  cfg.pins.d = BOARD_PINS.d;
+  cfg.pins.e = BOARD_PINS.e;
+  cfg.pins.clk = BOARD_PINS.clk;
+  cfg.pins.lat = BOARD_PINS.lat;
+  cfg.pins.oe = BOARD_PINS.oe;
   return cfg;
 }
 
@@ -339,12 +432,12 @@ static bool nvs_load_config() {
   nvs_handle_t h;
   if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
 
-  uint8_t  pc8 = 0, fid8 = 0;
+  uint8_t pc8 = 0, fid8 = 0;
   uint16_t pw16 = 0, ph16 = 0;
-  const esp_err_t e_pc  = nvs_get_u8 (h, "panel_count",  &pc8);
-  const esp_err_t e_fid = nvs_get_u8 (h, "first_id",     &fid8);
-  const esp_err_t e_pw  = nvs_get_u16(h, "panel_width",  &pw16);
-  const esp_err_t e_ph  = nvs_get_u16(h, "panel_height", &ph16);
+  const esp_err_t e_pc = nvs_get_u8(h, "panel_count", &pc8);
+  const esp_err_t e_fid = nvs_get_u8(h, "first_id", &fid8);
+  const esp_err_t e_pw = nvs_get_u16(h, "panel_width", &pw16);
+  const esp_err_t e_ph = nvs_get_u16(h, "panel_height", &ph16);
   nvs_close(h);
 
   // Partial records count as "not present" — fall back to defaults.
@@ -359,9 +452,9 @@ static bool nvs_load_config() {
   if (pw16 != 32 && pw16 != 64) return false;
   if (ph16 != 16 && ph16 != 32 && ph16 != 64) return false;
 
-  g_panel_count  = pc8;
-  g_first_id     = fid8;
-  g_panel_width  = pw16;
+  g_panel_count = pc8;
+  g_first_id = fid8;
+  g_panel_width = pw16;
   g_panel_height = ph16;
   return true;
 }
@@ -371,9 +464,9 @@ static esp_err_t nvs_save_config() {
   esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
   if (err != ESP_OK) return err;
 
-  err = nvs_set_u8 (h, "panel_count",  static_cast<uint8_t>(g_panel_count));
-  if (err == ESP_OK) err = nvs_set_u8 (h, "first_id",     static_cast<uint8_t>(g_first_id));
-  if (err == ESP_OK) err = nvs_set_u16(h, "panel_width",  g_panel_width);
+  err = nvs_set_u8(h, "panel_count", static_cast<uint8_t>(g_panel_count));
+  if (err == ESP_OK) err = nvs_set_u8(h, "first_id", static_cast<uint8_t>(g_first_id));
+  if (err == ESP_OK) err = nvs_set_u16(h, "panel_width", g_panel_width);
   if (err == ESP_OK) err = nvs_set_u16(h, "panel_height", g_panel_height);
   if (err == ESP_OK) err = nvs_commit(h);
 
@@ -386,8 +479,8 @@ static esp_err_t nvs_save_config() {
 // ======================================================================
 
 struct PendingConfig {
-  int      panel_count;
-  int      first_id;
+  int panel_count;
+  int first_id;
   uint16_t panel_width;
   uint16_t panel_height;
 };
@@ -399,51 +492,49 @@ static bool validate_configure(const cJSON *root, PendingConfig *out) {
   const cJSON *ly = cJSON_GetObjectItemCaseSensitive(root, "layout");
   const cJSON *fi = cJSON_GetObjectItemCaseSensitive(root, "first_id");
 
-  if (!cJSON_IsNumber(pc) || !cJSON_IsNumber(pw) || !cJSON_IsNumber(ph) ||
-      !cJSON_IsString(ly) || !cJSON_IsNumber(fi)) {
+  if (!cJSON_IsNumber(pc) || !cJSON_IsNumber(pw) || !cJSON_IsNumber(ph) || !cJSON_IsString(ly) ||
+      !cJSON_IsNumber(fi)) {
     return false;
   }
 
-  const int panel_count  = static_cast<int>(cJSON_GetNumberValue(pc));
-  const int first_id     = static_cast<int>(cJSON_GetNumberValue(fi));
-  const int panel_width  = static_cast<int>(cJSON_GetNumberValue(pw));
+  const int panel_count = static_cast<int>(cJSON_GetNumberValue(pc));
+  const int first_id = static_cast<int>(cJSON_GetNumberValue(fi));
+  const int panel_width = static_cast<int>(cJSON_GetNumberValue(pw));
   const int panel_height = static_cast<int>(cJSON_GetNumberValue(ph));
-  const char *layout     = ly->valuestring;
+  const char *layout = ly->valuestring;
 
-  if (panel_count < 1 || panel_count > MAX_PANELS)     return false;
-  if (first_id < 1 || first_id > 99)                   return false;
-  if (panel_width != 32 && panel_width != 64)          return false;
+  if (panel_count < 1 || panel_count > MAX_PANELS) return false;
+  if (first_id < 1 || first_id > 99) return false;
+  if (panel_width != 32 && panel_width != 64) return false;
   if (panel_height != 16 && panel_height != 32 && panel_height != 64) return false;
-  if (strcmp(layout, "horizontal") != 0)               return false;
+  if (strcmp(layout, "horizontal") != 0) return false;
 
-  out->panel_count  = panel_count;
-  out->first_id     = first_id;
-  out->panel_width  = static_cast<uint16_t>(panel_width);
+  out->panel_count = panel_count;
+  out->first_id = first_id;
+  out->panel_width = static_cast<uint16_t>(panel_width);
   out->panel_height = static_cast<uint16_t>(panel_height);
   return true;
 }
 
-static void send_configured_ack(bool changed) {
+static void send_configured_ack(bool changed, const ReplyTo *to) {
   char buf[256];
-  const int n = snprintf(buf, sizeof(buf),
-      "{\"type\":\"configured\",\"panel_count\":%d,\"panel_width\":%u,\"panel_height\":%u,"
-      "\"layout\":\"horizontal\",\"first_id\":%d,\"changed\":%s,\"uptime_ms\":%lld}\n",
-      g_panel_count, g_panel_width, g_panel_height, g_first_id,
-      changed ? "true" : "false",
-      static_cast<long long>(esp_timer_get_time() / 1000));
-  write_json_line(buf, n);
+  const int n =
+      snprintf(buf, sizeof(buf),
+               "{\"type\":\"configured\",\"panel_count\":%d,\"panel_width\":%u,\"panel_height\":%u,"
+               "\"layout\":\"horizontal\",\"first_id\":%d,\"changed\":%s,\"uptime_ms\":%lld}\n",
+               g_panel_count, g_panel_width, g_panel_height, g_first_id, changed ? "true" : "false",
+               static_cast<long long>(esp_timer_get_time() / 1000));
+  write_json_line(to, buf, n);
 }
 
-static void handle_configure(const cJSON *root) {
+static void handle_configure(const cJSON *root, const ReplyTo *to) {
   PendingConfig pending;
   if (!validate_configure(root, &pending)) return;  // silently dropped
 
   // No-op short-circuit.
-  if (pending.panel_count  == g_panel_count &&
-      pending.first_id     == g_first_id &&
-      pending.panel_width  == g_panel_width &&
-      pending.panel_height == g_panel_height) {
-    send_configured_ack(false);
+  if (pending.panel_count == g_panel_count && pending.first_id == g_first_id &&
+      pending.panel_width == g_panel_width && pending.panel_height == g_panel_height) {
+    send_configured_ack(false, to);
     return;
   }
 
@@ -455,9 +546,9 @@ static void handle_configure(const cJSON *root) {
 
   // Update runtime vars + wipe newly out-of-range slots under g_mutex.
   if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-    g_panel_count  = pending.panel_count;
-    g_first_id     = pending.first_id;
-    g_panel_width  = pending.panel_width;
+    g_panel_count = pending.panel_count;
+    g_first_id = pending.first_id;
+    g_panel_width = pending.panel_width;
     g_panel_height = pending.panel_height;
 
     for (int p = g_panel_count; p < MAX_PANELS; p++) {
@@ -487,9 +578,9 @@ static void handle_configure(const cJSON *root) {
 
   xSemaphoreGive(g_driver_mutex);
 
-  ESP_LOGI(TAG, "configure applied: panels=%d first_id=%d %ux%u",
-           g_panel_count, g_first_id, g_panel_width, g_panel_height);
-  send_configured_ack(true);
+  ESP_LOGI(TAG, "configure applied: panels=%d first_id=%d %ux%u", g_panel_count, g_first_id,
+           g_panel_width, g_panel_height);
+  send_configured_ack(true, to);
 }
 
 // ======================================================================
@@ -499,8 +590,7 @@ static void handle_configure(const cJSON *root) {
 static void apply_state_update(const cJSON *root) {
   const cJSON *state_node = cJSON_GetObjectItemCaseSensitive(root, "state");
   Status new_state;
-  if (!cJSON_IsString(state_node) ||
-      !parse_status_string(state_node->valuestring, &new_state)) {
+  if (!cJSON_IsString(state_node) || !parse_status_string(state_node->valuestring, &new_state)) {
     return;
   }
 
@@ -557,19 +647,16 @@ static void apply_state_update(const cJSON *root) {
     if (state_changed) {
       char id[8];
       format_client_id(panel, kind, id, sizeof(id));
-      ESP_LOGI(TAG, "[%s] state: %s -> %s%s%s",
-               id,
-               cs.pinned ? status_name(cs.state) : "unknown",
-               status_name(new_state),
-               event_str ? " event=" : "", event_str ? event_str : "");
+      ESP_LOGI(TAG, "[%s] state: %s -> %s%s%s", id, cs.pinned ? status_name(cs.state) : "unknown",
+               status_name(new_state), event_str ? " event=" : "", event_str ? event_str : "");
       cs.state = new_state;
       cs.state_changed_at_us = now_us;
       g_last_activity_us = now_us;
     }
     cs.pinned = true;
     cs.last_line_at_us = now_us;
-    if (have_count)     cs.subagent_count  = new_count;
-    if (have_active)    cs.tasks_active    = new_active;
+    if (have_count) cs.subagent_count = new_count;
+    if (have_active) cs.tasks_active = new_active;
     if (have_completed) cs.tasks_completed = new_completed;
     if (event_str) {
       strncpy(cs.last_event, event_str, sizeof(cs.last_event) - 1);
@@ -579,13 +666,13 @@ static void apply_state_update(const cJSON *root) {
   }
 }
 
-static void handle_ping(const cJSON *root) {
+static void handle_ping(const cJSON *root, const ReplyTo *to) {
   const cJSON *seq_node = cJSON_GetObjectItemCaseSensitive(root, "seq");
   int64_t seq = 0;
   if (cJSON_IsNumber(seq_node)) {
     seq = static_cast<int64_t>(cJSON_GetNumberValue(seq_node));
   }
-  send_pong(seq);
+  send_pong(seq, to);
 }
 
 static void handle_identify(const cJSON *root) {
@@ -596,7 +683,7 @@ static void handle_identify(const cJSON *root) {
   if (cJSON_IsNumber(dur_node)) {
     duration_ms = static_cast<int64_t>(cJSON_GetNumberValue(dur_node));
   }
-  if (duration_ms < 500)   duration_ms = 500;
+  if (duration_ms < 500) duration_ms = 500;
   if (duration_ms > 30000) duration_ms = 30000;
 
   const int64_t deadline = esp_timer_get_time() + duration_ms * 1000;
@@ -607,7 +694,7 @@ static void handle_identify(const cJSON *root) {
   ESP_LOGI(TAG, "identify: %lld ms", static_cast<long long>(duration_ms));
 }
 
-static void handle_resync() {
+static void handle_resync(const ReplyTo *to) {
   ClientSnapshot local[TOTAL_SLOTS];
   if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     memcpy(local, g_clients, sizeof(local));
@@ -618,12 +705,299 @@ static void handle_resync() {
   for (uint8_t p = 0; p < g_panel_count; p++) {
     for (uint8_t k = 0; k < SLOT_KIND_COUNT; k++) {
       const ClientSnapshot &cs = local[slot_index(p, static_cast<SlotKind>(k))];
-      if (cs.pinned) send_spontaneous_state_for(p, static_cast<SlotKind>(k), cs);
+      if (cs.pinned) send_spontaneous_state_for(p, static_cast<SlotKind>(k), cs, to);
     }
   }
 }
 
-static void handle_line(const char *line, size_t len) {
+// ======================================================================
+// Remote link provisioning (wire v1.4) — FIRMWARE.md §8 "Remote link over
+// SSH". provision / keygen / pin_hostkey are honoured only over USB: they
+// carry the Wi-Fi PSK and decide which server the device trusts, so
+// physical access is the credential. tunnel_status answers on any transport.
+// ======================================================================
+
+#ifdef CONFIG_CC_REMOTE_LINK
+
+static void reply_provisioned(const ReplyTo *to, bool ok, const char *error) {
+  static char buf[2048];  // the ok-ack carries wifi + ssh + mqtt summaries
+  if (xSemaphoreTake(g_reply_buf_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  const int n = remote_link_json_provisioned(buf, sizeof(buf), ok, error);
+  write_json_line(to, buf, n);
+  xSemaphoreGive(g_reply_buf_mutex);
+}
+
+static bool usb_only(const ReplyTo *to) {
+  if (!to || (!to->ssh && !to->mqtt)) return true;
+  reply_provisioned(to, false, "usb_only");
+  return false;
+}
+
+static bool copy_str_field(const cJSON *obj, const char *key, char *dst, size_t cap, size_t min_len,
+                           size_t max_len, bool *present) {
+  const cJSON *n = cJSON_GetObjectItemCaseSensitive(obj, key);
+  *present = (n != nullptr);
+  if (!n) return true;  // absent = unchanged
+  if (!cJSON_IsString(n)) return false;
+  const size_t len = strlen(n->valuestring);
+  if (len < min_len || len > max_len || len >= cap) return false;
+  strcpy(dst, n->valuestring);
+  return true;
+}
+
+static bool copy_port_field(const cJSON *obj, const char *key, uint16_t *dst) {
+  const cJSON *n = cJSON_GetObjectItemCaseSensitive(obj, key);
+  if (!n) return true;
+  if (!cJSON_IsNumber(n)) return false;
+  const double v = cJSON_GetNumberValue(n);
+  if (v < 1 || v > 65535 || v != static_cast<int>(v)) return false;
+  *dst = static_cast<uint16_t>(v);
+  return true;
+}
+
+static void handle_provision(const cJSON *root, const ReplyTo *to) {
+  if (!usb_only(to)) return;
+  RemoteLinkConfig c;
+  remote_link_load(c);
+  bool present;
+
+  const cJSON *wifi = cJSON_GetObjectItemCaseSensitive(root, "wifi");
+  if (wifi && !cJSON_IsObject(wifi)) {
+    reply_provisioned(to, false, "bad_ssid");
+    return;
+  }
+  if (wifi) {
+    if (!copy_str_field(wifi, "ssid", c.ssid, sizeof(c.ssid), 1, 32, &present)) {
+      reply_provisioned(to, false, "bad_ssid");
+      return;
+    }
+    char psk[65];
+    if (!copy_str_field(wifi, "psk", psk, sizeof(psk), 0, 63, &present)) {
+      reply_provisioned(to, false, "bad_psk");
+      return;
+    }
+    if (present) {
+      const size_t l = strlen(psk);
+      if (l != 0 && l < 8) {
+        reply_provisioned(to, false, "bad_psk");
+        return;
+      }
+      strcpy(c.psk, psk);
+    }
+  }
+
+  const cJSON *ssh = cJSON_GetObjectItemCaseSensitive(root, "ssh");
+  if (ssh && !cJSON_IsObject(ssh)) {
+    reply_provisioned(to, false, "bad_host");
+    return;
+  }
+  if (ssh) {
+    if (!copy_str_field(ssh, "host", c.host, sizeof(c.host), 1, 253, &present)) {
+      reply_provisioned(to, false, "bad_host");
+      return;
+    }
+    if (!copy_port_field(ssh, "port", &c.port)) {
+      reply_provisioned(to, false, "bad_port");
+      return;
+    }
+    if (!copy_str_field(ssh, "user", c.user, sizeof(c.user), 1, 32, &present)) {
+      reply_provisioned(to, false, "bad_user");
+      return;
+    }
+    if (!copy_port_field(ssh, "listen_port", &c.listen_port)) {
+      reply_provisioned(to, false, "bad_listen_port");
+      return;
+    }
+  }
+
+  const cJSON *en = cJSON_GetObjectItemCaseSensitive(root, "enabled");
+  if (en) {
+    if (!cJSON_IsBool(en)) {
+      reply_provisioned(to, false, "bad_enabled");
+      return;
+    }
+    c.enabled = cJSON_IsTrue(en);
+  }
+
+#ifdef CONFIG_CC_MQTT_LINK
+  // v1.5: optional "mqtt" object, same merge semantics as "wifi"/"ssh".
+  // Validated completely before anything (including the v1.4 half) is
+  // saved, so a rejected provision changes nothing.
+  MqttLinkConfig m;
+  remote_link_load_mqtt(m);
+  bool mqtt_present = false;
+  const char *ca_pem = nullptr;
+  const cJSON *mq = cJSON_GetObjectItemCaseSensitive(root, "mqtt");
+  if (mq && !cJSON_IsObject(mq)) {
+    reply_provisioned(to, false, "bad_mqtt_host");
+    return;
+  }
+  if (mq) {
+    mqtt_present = true;
+    if (!copy_str_field(mq, "host", m.host, sizeof(m.host), 1, 253, &present)) {
+      reply_provisioned(to, false, "bad_mqtt_host");
+      return;
+    }
+    if (!copy_port_field(mq, "port", &m.port)) {
+      reply_provisioned(to, false, "bad_mqtt_port");
+      return;
+    }
+    if (!copy_str_field(mq, "user", m.user, sizeof(m.user), 1, 64, &present)) {
+      reply_provisioned(to, false, "bad_mqtt_user");
+      return;
+    }
+    if (!copy_str_field(mq, "pass", m.pass, sizeof(m.pass), 1, 128, &present)) {
+      reply_provisioned(to, false, "bad_mqtt_pass");
+      return;
+    }
+    if (!copy_str_field(mq, "device", m.device, sizeof(m.device), 1, 32, &present)) {
+      reply_provisioned(to, false, "bad_mqtt_device");
+      return;
+    }
+    if (present) {
+      for (const char *p = m.device; *p; p++) {
+        const bool ok = (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-';
+        if (!ok) {
+          reply_provisioned(to, false, "bad_mqtt_device");
+          return;
+        }
+      }
+    }
+    const cJSON *ca = cJSON_GetObjectItemCaseSensitive(mq, "ca");
+    if (ca) {
+      if (!cJSON_IsString(ca)) {
+        reply_provisioned(to, false, "bad_mqtt_ca");
+        return;
+      }
+      const size_t ca_len = strlen(ca->valuestring);
+      if (ca_len == 0 || ca_len > MQTT_CA_PEM_MAX ||
+          strstr(ca->valuestring, "BEGIN CERTIFICATE") == nullptr) {
+        reply_provisioned(to, false, "bad_mqtt_ca");
+        return;
+      }
+      ca_pem = ca->valuestring;
+    }
+    const cJSON *mqen = cJSON_GetObjectItemCaseSensitive(mq, "enabled");
+    if (mqen) {
+      if (!cJSON_IsBool(mqen)) {
+        reply_provisioned(to, false, "bad_mqtt_enabled");
+        return;
+      }
+      m.enabled = cJSON_IsTrue(mqen);
+    }
+  }
+#endif
+
+  if (remote_link_save(c) != ESP_OK) {
+    reply_provisioned(to, false, "nvs_write_failed");
+    return;
+  }
+#ifdef CONFIG_CC_MQTT_LINK
+  if (mqtt_present) {
+    if (remote_link_save_mqtt(m) != ESP_OK) {
+      reply_provisioned(to, false, "nvs_write_failed");
+      return;
+    }
+    if (ca_pem && remote_link_save_mqtt_ca(ca_pem, strlen(ca_pem)) != ESP_OK) {
+      reply_provisioned(to, false, "nvs_write_failed");
+      return;
+    }
+    ESP_LOGI(TAG, "provisioned mqtt: %s@%s:%u device=%s ca=%s enabled=%d", m.user, m.host, m.port,
+             m.device, remote_link_has_mqtt_ca() ? "yes" : "no", m.enabled);
+  }
+#endif
+  ESP_LOGI(TAG, "provisioned: ssid='%s' ssh=%s@%s:%u listen=%u enabled=%d", c.ssid, c.user, c.host,
+           c.port, c.listen_port, c.enabled);
+  ssh_tunnel_apply_config();  // also re-evaluates the shared Wi-Fi station
+#ifdef CONFIG_CC_MQTT_LINK
+  mqtt_link_apply_config();
+#endif
+  reply_provisioned(to, true, nullptr);
+}
+
+static void handle_keygen(const cJSON *root, const ReplyTo *to) {
+  if (!usb_only(to)) return;
+  const cJSON *r = cJSON_GetObjectItemCaseSensitive(root, "replace");
+  const bool replace = cJSON_IsTrue(r);
+  bool generated = false;
+  if (remote_link_keygen(replace, &generated) != ESP_OK) {
+    reply_provisioned(to, false, "keygen_failed");
+    return;
+  }
+  ESP_LOGI(TAG, "keygen: %s; stack high-water mark %u bytes free",
+           generated ? "generated" : "existing key returned",
+           (unsigned)uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
+  static char buf[1024];
+  if (xSemaphoreTake(g_reply_buf_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  const int n = remote_link_json_pubkey(buf, sizeof(buf), generated);
+  write_json_line(to, buf, n);
+  xSemaphoreGive(g_reply_buf_mutex);
+  if (generated) ssh_tunnel_apply_config();  // a link waiting on "no key" can start
+}
+
+// Normalise "SHA256:<b64>" / "<b64>" / padded variants to "SHA256:<b64 unpadded>".
+static bool normalise_fingerprint(const char *in, char *out, size_t cap) {
+  if (strncmp(in, "SHA256:", 7) == 0) in += 7;
+  size_t len = strlen(in);
+  while (len > 0 && in[len - 1] == '=')
+    len--;
+  if (len != 43) return false;  // 32 bytes → 43 unpadded base64 chars
+  for (size_t i = 0; i < len; i++) {
+    const char ch = in[i];
+    const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                    (ch >= '0' && ch <= '9') || ch == '+' || ch == '/';
+    if (!ok) return false;
+  }
+  return snprintf(out, cap, "SHA256:%.*s", static_cast<int>(len), in) < static_cast<int>(cap);
+}
+
+static void handle_pin_hostkey(const cJSON *root, const ReplyTo *to) {
+  if (!usb_only(to)) return;
+  RemoteLinkConfig c;
+  remote_link_load(c);
+  const cJSON *fp = cJSON_GetObjectItemCaseSensitive(root, "fingerprint");
+  if (!fp || cJSON_IsNull(fp)) {
+    c.hostkey_fp[0] = '\0';
+  } else if (!cJSON_IsString(fp) ||
+             !normalise_fingerprint(fp->valuestring, c.hostkey_fp, sizeof(c.hostkey_fp))) {
+    reply_provisioned(to, false, "bad_fingerprint");
+    return;
+  }
+  if (remote_link_save(c) != ESP_OK) {
+    reply_provisioned(to, false, "nvs_write_failed");
+    return;
+  }
+  ESP_LOGI(TAG, "host key pin %s", c.hostkey_fp[0] ? c.hostkey_fp : "cleared");
+  ssh_tunnel_apply_config();
+  reply_provisioned(to, true, nullptr);
+}
+
+static void handle_tunnel_status(const ReplyTo *to) {
+  static char buf[1024];
+  if (xSemaphoreTake(g_reply_buf_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  const int n = ssh_tunnel_json_status(buf, sizeof(buf));
+  write_json_line(to, buf, n);
+  xSemaphoreGive(g_reply_buf_mutex);
+}
+
+#ifdef CONFIG_CC_MQTT_LINK
+static void handle_mqtt_status(const ReplyTo *to) {
+  static char buf[1024];
+  if (xSemaphoreTake(g_reply_buf_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  const int n = mqtt_link_json_status(buf, sizeof(buf));
+  write_json_line(to, buf, n);
+  xSemaphoreGive(g_reply_buf_mutex);
+}
+#endif
+
+// Unsolicited events from the tunnel task (hostkey_seen) → USB.
+static void remote_link_event_sink(const char *json_line, size_t len) {
+  usb_write_line(json_line, len);
+}
+
+#endif  // CONFIG_CC_REMOTE_LINK
+
+static void handle_line(const char *line, size_t len, const ReplyTo *to) {
   if (len == 0) return;
 
   cJSON *root = cJSON_Parse(line);
@@ -637,13 +1011,27 @@ static void handle_line(const char *line, size_t len) {
   } else if (strcmp(type_str, "state") == 0) {
     apply_state_update(root);
   } else if (strcmp(type_str, "ping") == 0) {
-    handle_ping(root);
+    handle_ping(root, to);
   } else if (strcmp(type_str, "resync") == 0) {
-    handle_resync();
+    handle_resync(to);
   } else if (strcmp(type_str, "configure") == 0) {
-    handle_configure(root);
+    handle_configure(root, to);
   } else if (strcmp(type_str, "identify") == 0) {
     handle_identify(root);
+#ifdef CONFIG_CC_REMOTE_LINK
+  } else if (strcmp(type_str, "provision") == 0) {
+    handle_provision(root, to);
+  } else if (strcmp(type_str, "keygen") == 0) {
+    handle_keygen(root, to);
+  } else if (strcmp(type_str, "pin_hostkey") == 0) {
+    handle_pin_hostkey(root, to);
+  } else if (strcmp(type_str, "tunnel_status") == 0) {
+    handle_tunnel_status(to);
+#endif
+#ifdef CONFIG_CC_MQTT_LINK
+  } else if (strcmp(type_str, "mqtt_status") == 0) {
+    handle_mqtt_status(to);
+#endif
   }
   // Unknown types: ignore for forward compat.
 
@@ -654,10 +1042,12 @@ static void handle_line(const char *line, size_t len) {
 // Serial reader task.
 // ======================================================================
 
-static constexpr size_t LINE_BUF_MAX = 512;
+// 4 KB on USB (a v1.5 provision line carrying the broker CA runs ~1.5 KB;
+// FIRMWARE.md §8). The SSH/MQTT ingresses keep their own 512-byte caps.
+static constexpr size_t LINE_BUF_MAX = 4096;
 
 static void serial_reader_task(void *) {
-  char   line[LINE_BUF_MAX];
+  char line[LINE_BUF_MAX];
   size_t len = 0;
   uint8_t chunk[128];
 
@@ -671,10 +1061,11 @@ static void serial_reader_task(void *) {
     g_last_rx_us = esp_timer_get_time();
     for (int i = 0; i < n; i++) {
       const char c = static_cast<char>(chunk[i]);
-      if (c == '\r') continue;
-      if (c == '\n') {
+      // CR or LF ends a line, so a human in `screen`/`minicom` can press
+      // Enter (which sends CR). Empty lines are ignored, so CRLF is fine.
+      if (c == '\r' || c == '\n') {
         line[len] = '\0';
-        handle_line(line, len);
+        if (len > 0) handle_line(line, len, nullptr);
         len = 0;
       } else if (len < LINE_BUF_MAX - 1) {
         line[len++] = c;
@@ -683,6 +1074,25 @@ static void serial_reader_task(void *) {
       }
     }
   }
+}
+
+// SSH tunnel ingress — same dispatcher as serial, with replies routed to
+// the originating channel. Runs on the tunnel task (see ssh_tunnel.h).
+[[maybe_unused]] static void ssh_line_handler(const char *line, size_t len, SshClient *reply_to) {
+  g_last_rx_us = esp_timer_get_time();
+  ReplyTo to{};
+  to.ssh = reply_to;
+  handle_line(line, len, &to);
+}
+
+// MQTT ingress — same dispatcher, with replies routed to the originating
+// bridge's topic suffix. Runs on the esp-mqtt event task (see mqtt_link.h).
+[[maybe_unused]] static void mqtt_line_handler(const char *line, size_t len,
+                                               MqttBridgeRef *reply_to) {
+  g_last_rx_us = esp_timer_get_time();
+  ReplyTo to{};
+  to.mqtt = reply_to;
+  handle_line(line, len, &to);
 }
 
 // ======================================================================
@@ -710,9 +1120,9 @@ static void ack_button_task(void *) {
   gpio_config(&btn_cfg);
 
   // Pulled-up = HIGH = not pressed; LOW = pressed.
-  bool last_steady    = true;   // last debounced state
-  bool candidate      = true;   // most recent raw read
-  int  candidate_runs = 0;      // consecutive matches at the new level
+  bool last_steady = true;  // last debounced state
+  bool candidate = true;    // most recent raw read
+  int candidate_runs = 0;   // consecutive matches at the new level
 
   ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));
   ESP_LOGI(TAG, "ack_button_task: up (GPIO %d)", BOARD_PINS.ack_button);
@@ -802,15 +1212,15 @@ static void draw_glyph(Hub75Driver &d, const Viewport &vp, int16_t x, int16_t y,
       const int16_t local_x = x + col;
       if (local_x < 0 || local_x >= vp.w) continue;
       if (bits & (1 << (FONT_W - 1 - col))) {
-        put_pixel(d,static_cast<uint16_t>(vp.x0 + local_x),
-                    static_cast<uint16_t>(vp.y0 + local_y), r, g, b);
+        put_pixel(d, static_cast<uint16_t>(vp.x0 + local_x), static_cast<uint16_t>(vp.y0 + local_y),
+                  r, g, b);
       }
     }
   }
 }
 
-static void draw_text(Hub75Driver &d, const Viewport &vp, int16_t x, int16_t y,
-                      const char *s, uint8_t r, uint8_t g, uint8_t b) {
+static void draw_text(Hub75Driver &d, const Viewport &vp, int16_t x, int16_t y, const char *s,
+                      uint8_t r, uint8_t g, uint8_t b) {
   while (*s) {
     const uint8_t c = static_cast<uint8_t>(*s);
     if (c < 128) draw_glyph(d, vp, x, y, FONT_5X7[c], r, g, b);
@@ -821,9 +1231,8 @@ static void draw_text(Hub75Driver &d, const Viewport &vp, int16_t x, int16_t y,
 
 // Scaled glyph drawer — each set bit becomes a scale × scale block. Used by
 // the identify display to paint panel IDs large enough to read across a room.
-static void draw_glyph_scaled(Hub75Driver &d, const Viewport &vp,
-                              int16_t x, int16_t y, const uint8_t rows[7],
-                              int scale, uint8_t r, uint8_t g, uint8_t b) {
+static void draw_glyph_scaled(Hub75Driver &d, const Viewport &vp, int16_t x, int16_t y,
+                              const uint8_t rows[7], int scale, uint8_t r, uint8_t g, uint8_t b) {
   for (int row = 0; row < FONT_H; row++) {
     const uint8_t bits = rows[row];
     for (int col = 0; col < FONT_W; col++) {
@@ -834,8 +1243,8 @@ static void draw_glyph_scaled(Hub75Driver &d, const Viewport &vp,
         for (int dx = 0; dx < scale; dx++) {
           const int16_t local_x = x + col * scale + dx;
           if (local_x < 0 || local_x >= vp.w) continue;
-          put_pixel(d,static_cast<uint16_t>(vp.x0 + local_x),
-                      static_cast<uint16_t>(vp.y0 + local_y), r, g, b);
+          put_pixel(d, static_cast<uint16_t>(vp.x0 + local_x),
+                    static_cast<uint16_t>(vp.y0 + local_y), r, g, b);
         }
       }
     }
@@ -844,7 +1253,8 @@ static void draw_glyph_scaled(Hub75Driver &d, const Viewport &vp,
 
 static int text_width_px(const char *s) {
   int n = 0;
-  while (*s++) n++;
+  while (*s++)
+    n++;
   return n > 0 ? n * FONT_STRIDE - 1 : 0;
 }
 
@@ -852,7 +1262,9 @@ static int text_width_px(const char *s) {
 // State visuals.
 // ======================================================================
 
-struct Rgb { uint8_t r, g, b; };
+struct Rgb {
+  uint8_t r, g, b;
+};
 
 // ============================================================================
 // Shadow framebuffer
@@ -871,8 +1283,7 @@ static constexpr int SHADOW_MAX_W = MAX_PANELS * 64;
 static constexpr int SHADOW_MAX_H = 32;
 static uint8_t g_shadow[SHADOW_MAX_W * SHADOW_MAX_H * 3];
 
-static inline void put_pixel(Hub75Driver &d, int x, int y,
-                             uint8_t r, uint8_t g, uint8_t b) {
+static inline void put_pixel(Hub75Driver &d, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
   const int stride = g_panel_count * g_panel_width;
   if (x >= 0 && y >= 0 && x < stride && y < g_panel_height) {
     const size_t idx = (static_cast<size_t>(y) * stride + x) * 3;
@@ -896,65 +1307,79 @@ static inline void clear_shadow() {
 
 static Rgb status_color_bright(Status s) {
   switch (s) {
-    case Status::IDLE:       return {30,  180, 40 };
-    case Status::WORKING:    return {240, 160, 10 };
-    case Status::THINKING:   return {210, 120, 30 };
-    case Status::BLOCKED:    return {240, 40,  40 };
-    case Status::COMPACTING: return {30,  180, 200};
-    case Status::ERROR:      return {255, 30,  30 };
-    default:                 return {80,  80,  220};
+  case Status::IDLE:
+    return {30, 180, 40};
+  case Status::WORKING:
+    return {240, 160, 10};
+  case Status::THINKING:
+    return {210, 120, 30};
+  case Status::BLOCKED:
+    return {240, 40, 40};
+  case Status::COMPACTING:
+    return {30, 180, 200};
+  case Status::ERROR:
+    return {255, 30, 30};
+  default:
+    return {80, 80, 220};
   }
 }
 
 static Rgb status_color_dim(Status s) {
   switch (s) {
-    case Status::IDLE:       return {4,  28, 6  };
-    case Status::WORKING:    return {50, 32, 2  };
-    case Status::THINKING:   return {40, 24, 4  };
-    case Status::BLOCKED:    return {60, 8,  8  };
-    case Status::COMPACTING: return {4,  28, 32 };
-    case Status::ERROR:      return {80, 6,  6  };
-    default:                 return {14, 14, 40 };
+  case Status::IDLE:
+    return {4, 28, 6};
+  case Status::WORKING:
+    return {50, 32, 2};
+  case Status::THINKING:
+    return {40, 24, 4};
+  case Status::BLOCKED:
+    return {60, 8, 8};
+  case Status::COMPACTING:
+    return {4, 28, 32};
+  case Status::ERROR:
+    return {80, 6, 6};
+  default:
+    return {14, 14, 40};
   }
 }
 
 static float border_intensity(Status s, float t_since) {
   switch (s) {
-    case Status::IDLE: {
-      const float phase = fmodf(t_since, 6.0f) / 6.0f;
-      return 0.9f + 0.1f * sinf(phase * 2.0f * static_cast<float>(M_PI));
+  case Status::IDLE: {
+    const float phase = fmodf(t_since, 6.0f) / 6.0f;
+    return 0.9f + 0.1f * sinf(phase * 2.0f * static_cast<float>(M_PI));
+  }
+  case Status::WORKING: {
+    const float phase = fmodf(t_since, 1.2f) / 1.2f;
+    return 0.675f + 0.325f * sinf(phase * 2.0f * static_cast<float>(M_PI));
+  }
+  case Status::THINKING: {
+    const float phase = fmodf(t_since, 3.0f) / 3.0f;
+    return 0.775f + 0.225f * sinf(phase * 2.0f * static_cast<float>(M_PI));
+  }
+  case Status::BLOCKED: {
+    const float phase = fmodf(t_since, 0.6f) / 0.6f;
+    return phase < 0.6f ? 1.0f : 0.08f;
+  }
+  case Status::COMPACTING: {
+    return 0.6f;
+  }
+  case Status::ERROR: {
+    if (t_since < 3.0f) {
+      const float phase = fmodf(t_since, 0.25f) / 0.25f;
+      return phase < 0.5f ? 1.0f : 0.15f;
     }
-    case Status::WORKING: {
-      const float phase = fmodf(t_since, 1.2f) / 1.2f;
-      return 0.675f + 0.325f * sinf(phase * 2.0f * static_cast<float>(M_PI));
-    }
-    case Status::THINKING: {
-      const float phase = fmodf(t_since, 3.0f) / 3.0f;
-      return 0.775f + 0.225f * sinf(phase * 2.0f * static_cast<float>(M_PI));
-    }
-    case Status::BLOCKED: {
-      const float phase = fmodf(t_since, 0.6f) / 0.6f;
-      return phase < 0.6f ? 1.0f : 0.08f;
-    }
-    case Status::COMPACTING: {
-      return 0.6f;
-    }
-    case Status::ERROR: {
-      if (t_since < 3.0f) {
-        const float phase = fmodf(t_since, 0.25f) / 0.25f;
-        return phase < 0.5f ? 1.0f : 0.15f;
-      }
-      return 1.0f;
-    }
-    default: {
-      const float phase = fmodf(t_since, 4.0f) / 4.0f;
-      return 0.5f + 0.5f * sinf(phase * 2.0f * static_cast<float>(M_PI));
-    }
+    return 1.0f;
+  }
+  default: {
+    const float phase = fmodf(t_since, 4.0f) / 4.0f;
+    return 0.5f + 0.5f * sinf(phase * 2.0f * static_cast<float>(M_PI));
+  }
   }
 }
 
-static void render_border(Hub75Driver &d, const Viewport &vp, Status s, float t_since,
-                          bool acked, bool screensaver) {
+static void render_border(Hub75Driver &d, const Viewport &vp, Status s, float t_since, bool acked,
+                          bool screensaver) {
   uint8_t r, g, b;
   if (screensaver) {
     // Heavy dim, no animation. Override any state-specific behavior so a
@@ -981,12 +1406,12 @@ static void render_border(Hub75Driver &d, const Viewport &vp, Status s, float t_
   }
 
   for (int x = 0; x < vp.w; x++) {
-    put_pixel(d,vp.x0 + x, vp.y0,             r, g, b);
-    put_pixel(d,vp.x0 + x, vp.y0 + vp.h - 1,  r, g, b);
+    put_pixel(d, vp.x0 + x, vp.y0, r, g, b);
+    put_pixel(d, vp.x0 + x, vp.y0 + vp.h - 1, r, g, b);
   }
   for (int y = 1; y < vp.h - 1; y++) {
-    put_pixel(d,vp.x0,             vp.y0 + y, r, g, b);
-    put_pixel(d,vp.x0 + vp.w - 1,  vp.y0 + y, r, g, b);
+    put_pixel(d, vp.x0, vp.y0 + y, r, g, b);
+    put_pixel(d, vp.x0 + vp.w - 1, vp.y0 + y, r, g, b);
   }
 
   if (s == Status::COMPACTING) {
@@ -1001,8 +1426,8 @@ static void render_border(Hub75Driver &d, const Viewport &vp, Status s, float t_
       const uint8_t rr = static_cast<uint8_t>(bright.r * scale / 255);
       const uint8_t gg = static_cast<uint8_t>(bright.g * scale / 255);
       const uint8_t bb = static_cast<uint8_t>(bright.b * scale / 255);
-      put_pixel(d,vp.x0 + x, vp.y0,             rr, gg, bb);
-      put_pixel(d,vp.x0 + x, vp.y0 + vp.h - 1,  rr, gg, bb);
+      put_pixel(d, vp.x0 + x, vp.y0, rr, gg, bb);
+      put_pixel(d, vp.x0 + x, vp.y0 + vp.h - 1, rr, gg, bb);
     }
   }
 }
@@ -1010,16 +1435,35 @@ static void render_border(Hub75Driver &d, const Viewport &vp, Status s, float t_
 // Auto-fall-back to shortened names when the viewport is too narrow for the
 // full word. Keeps the renderer oblivious to panel-vs-half layout.
 static const char *state_text_for(Status s, int width) {
-  const char *longer  = nullptr;
+  const char *longer = nullptr;
   const char *shorter = nullptr;
   switch (s) {
-    case Status::IDLE:       longer = "IDLE";       shorter = "IDLE"; break;
-    case Status::WORKING:    longer = "WORKING";    shorter = "WRK";  break;
-    case Status::THINKING:   longer = "THINKING";   shorter = "THNK"; break;
-    case Status::BLOCKED:    longer = "BLOCKED";    shorter = "BLK";  break;
-    case Status::COMPACTING: longer = "COMPACTING"; shorter = "CMPT"; break;
-    case Status::ERROR:      longer = "ERROR";      shorter = "ERR";  break;
-    default: return "";
+  case Status::IDLE:
+    longer = "IDLE";
+    shorter = "IDLE";
+    break;
+  case Status::WORKING:
+    longer = "WORKING";
+    shorter = "WRK";
+    break;
+  case Status::THINKING:
+    longer = "THINKING";
+    shorter = "THNK";
+    break;
+  case Status::BLOCKED:
+    longer = "BLOCKED";
+    shorter = "BLK";
+    break;
+  case Status::COMPACTING:
+    longer = "COMPACTING";
+    shorter = "CMPT";
+    break;
+  case Status::ERROR:
+    longer = "ERROR";
+    shorter = "ERR";
+    break;
+  default:
+    return "";
   }
   const int long_w = text_width_px(longer);
   return (long_w <= width - 2) ? longer : shorter;  // -2 leaves breathing room from border
@@ -1029,7 +1473,7 @@ static const char *state_text_for(Status s, int width) {
 // factor. Screensaver dominates when both are active — its scale is much
 // heavier, so chaining ack on top would just clip down a few more bits
 // for no useful contrast.
-static constexpr int ACK_NUM = 7;   // 70% of bright
+static constexpr int ACK_NUM = 7;  // 70% of bright
 static constexpr int ACK_DEN = 10;
 static inline Rgb apply_dim(Rgb c, bool acked, bool screensaver) {
   int num = ACK_DEN;  // start at 1.0 in ACK units
@@ -1042,14 +1486,14 @@ static inline Rgb apply_dim(Rgb c, bool acked, bool screensaver) {
     den = ACK_DEN;
   }
   return {
-    static_cast<uint8_t>(c.r * num / den),
-    static_cast<uint8_t>(c.g * num / den),
-    static_cast<uint8_t>(c.b * num / den),
+      static_cast<uint8_t>(c.r * num / den),
+      static_cast<uint8_t>(c.g * num / den),
+      static_cast<uint8_t>(c.b * num / den),
   };
 }
 
-static void render_state_text(Hub75Driver &d, const Viewport &vp, Status s,
-                              bool acked, bool screensaver) {
+static void render_state_text(Hub75Driver &d, const Viewport &vp, Status s, bool acked,
+                              bool screensaver) {
   const Rgb c = apply_dim(status_color_bright(s), acked, screensaver);
   const int16_t y = (vp.h - FONT_H) / 2;
 
@@ -1058,7 +1502,7 @@ static void render_state_text(Hub75Driver &d, const Viewport &vp, Status s,
     const int spacing = (vp.w >= 48) ? 4 : 3;
     const int16_t cx = vp.w / 2;
     for (int i = -1; i <= 1; i++) {
-      put_pixel(d,vp.x0 + cx + i * spacing, vp.y0 + y + FONT_H - 1, c.r, c.g, c.b);
+      put_pixel(d, vp.x0 + cx + i * spacing, vp.y0 + y + FONT_H - 1, c.r, c.g, c.b);
     }
     return;
   }
@@ -1075,16 +1519,16 @@ static void render_state_text(Hub75Driver &d, const Viewport &vp, Status s,
 // cells of the same state color. If the total exceeds MAX_RECTS, the
 // rightmost cell becomes OVERFLOW_COLOR — same convention as the
 // subagent bar — to signal "more is going on than what's shown."
-static void render_task_bar(Hub75Driver &d, const Viewport &vp, Status s,
-                            int active, int completed, bool acked, bool screensaver) {
+static void render_task_bar(Hub75Driver &d, const Viewport &vp, Status s, int active, int completed,
+                            bool acked, bool screensaver) {
   if (active <= 0 && completed <= 0) return;
-  if (active < 0)    active = 0;
+  if (active < 0) active = 0;
   if (completed < 0) completed = 0;
 
   const bool narrow = (vp.w < 48);
-  const int rect_w  = narrow ? 2 : 4;
-  const int rect_h  = narrow ? 2 : 3;
-  const int stride  = rect_w + 1;
+  const int rect_w = narrow ? 2 : 4;
+  const int rect_h = narrow ? 2 : 3;
+  const int stride = rect_w + 1;
   constexpr int MAX_RECTS = 10;
   constexpr Rgb OVERFLOW_COLOR_RAW = {200, 50, 50};
 
@@ -1095,9 +1539,9 @@ static void render_task_bar(Hub75Driver &d, const Viewport &vp, Status s,
   const int16_t y0 = 1 + 1;  // 1 row of border, 1 row of gap
 
   const Rgb bright = apply_dim(status_color_bright(s), acked, screensaver);
-  const Rgb dim    = {static_cast<uint8_t>(bright.r * 35 / 100),
-                      static_cast<uint8_t>(bright.g * 35 / 100),
-                      static_cast<uint8_t>(bright.b * 35 / 100)};
+  const Rgb dim = {static_cast<uint8_t>(bright.r * 35 / 100),
+                   static_cast<uint8_t>(bright.g * 35 / 100),
+                   static_cast<uint8_t>(bright.b * 35 / 100)};
   const Rgb overflow = apply_dim(OVERFLOW_COLOR_RAW, acked, screensaver);
 
   for (int i = 0; i < rect_count; i++) {
@@ -1106,7 +1550,7 @@ static void render_task_bar(Hub75Driver &d, const Viewport &vp, Status s,
     const Rgb c = is_overflow ? overflow : (i < completed ? bright : dim);
     for (int dy = 0; dy < rect_h; dy++) {
       for (int dx = 0; dx < rect_w; dx++) {
-        put_pixel(d,vp.x0 + cx + dx, vp.y0 + y0 + dy, c.r, c.g, c.b);
+        put_pixel(d, vp.x0 + cx + dx, vp.y0 + y0 + dy, c.r, c.g, c.b);
       }
     }
   }
@@ -1114,14 +1558,14 @@ static void render_task_bar(Hub75Driver &d, const Viewport &vp, Status s,
 
 // Subagent-count bar. Cells scale down for narrow viewports so the bar
 // always fits with at least 2 px of side margin.
-static void render_subagent_bar(Hub75Driver &d, const Viewport &vp, Status s, int count,
-                                bool acked, bool screensaver) {
+static void render_subagent_bar(Hub75Driver &d, const Viewport &vp, Status s, int count, bool acked,
+                                bool screensaver) {
   if (count <= 0) return;
 
   const bool narrow = (vp.w < 48);
-  const int rect_w  = narrow ? 2 : 4;
-  const int rect_h  = narrow ? 2 : 3;
-  const int stride  = rect_w + 1;
+  const int rect_w = narrow ? 2 : 4;
+  const int rect_h = narrow ? 2 : 3;
+  const int stride = rect_w + 1;
   constexpr int MAX_RECTS = 10;
   constexpr Rgb OVERFLOW_COLOR_RAW = {200, 50, 50};
 
@@ -1129,7 +1573,7 @@ static void render_subagent_bar(Hub75Driver &d, const Viewport &vp, Status s, in
   const int total_w = MAX_RECTS * stride - 1;
   const int16_t x0 = (vp.w - total_w) / 2;
   const int16_t y0 = vp.h - 1 - 1 - rect_h;
-  const Rgb base     = apply_dim(status_color_bright(s), acked, screensaver);
+  const Rgb base = apply_dim(status_color_bright(s), acked, screensaver);
   const Rgb overflow = apply_dim(OVERFLOW_COLOR_RAW, acked, screensaver);
 
   for (int i = 0; i < rect_count; i++) {
@@ -1138,7 +1582,7 @@ static void render_subagent_bar(Hub75Driver &d, const Viewport &vp, Status s, in
     const Rgb c = is_overflow ? overflow : base;
     for (int dy = 0; dy < rect_h; dy++) {
       for (int dx = 0; dx < rect_w; dx++) {
-        put_pixel(d,vp.x0 + cx + dx, vp.y0 + y0 + dy, c.r, c.g, c.b);
+        put_pixel(d, vp.x0 + cx + dx, vp.y0 + y0 + dy, c.r, c.g, c.b);
       }
     }
   }
@@ -1146,18 +1590,16 @@ static void render_subagent_bar(Hub75Driver &d, const Viewport &vp, Status s, in
 
 // Per-slot RX pulse — single pixel just inside top-right border, decays
 // over 250 ms after the slot's last received line.
-static void render_rx_flash(Hub75Driver &d, const Viewport &vp, Status s,
-                            int64_t now_us, int64_t last_line_us) {
+static void render_rx_flash(Hub75Driver &d, const Viewport &vp, Status s, int64_t now_us,
+                            int64_t last_line_us) {
   if (last_line_us == 0) return;
   constexpr int64_t FLASH_US = 250'000;
   const int64_t since = now_us - last_line_us;
   if (since >= FLASH_US) return;
   const float i = 1.0f - static_cast<float>(since) / static_cast<float>(FLASH_US);
   const Rgb c = status_color_bright(s);
-  put_pixel(d,vp.x0 + vp.w - 3, vp.y0 + 1,
-              static_cast<uint8_t>(c.r * i),
-              static_cast<uint8_t>(c.g * i),
-              static_cast<uint8_t>(c.b * i));
+  put_pixel(d, vp.x0 + vp.w - 3, vp.y0 + 1, static_cast<uint8_t>(c.r * i),
+            static_cast<uint8_t>(c.g * i), static_cast<uint8_t>(c.b * i));
 }
 
 // Placeholder for the opposite half of a panel when only one half is pinned.
@@ -1165,7 +1607,7 @@ static void render_rx_flash(Hub75Driver &d, const Viewport &vp, Status s,
 static void render_unpinned_placeholder(Hub75Driver &d, const Viewport &vp) {
   const int16_t cx = vp.w / 2;
   const int16_t cy = vp.h / 2;
-  put_pixel(d,vp.x0 + cx, vp.y0 + cy, 12, 12, 18);
+  put_pixel(d, vp.x0 + cx, vp.y0 + cy, 12, 12, 18);
 }
 
 // Identify display — paint each owned panel's ID large and centered, in a
@@ -1193,15 +1635,13 @@ static void render_identify(Hub75Driver &d) {
 
     const int total_w = (len * FONT_STRIDE - 1) * scale;
     const int total_h = FONT_H * scale;
-    const int16_t x0  = (vp.w - total_w) / 2;
-    const int16_t y0  = (vp.h - total_h) / 2;
+    const int16_t x0 = (vp.w - total_w) / 2;
+    const int16_t y0 = (vp.h - total_h) / 2;
 
     for (int i = 0; i < len; i++) {
       const uint8_t c = static_cast<uint8_t>(id[i]);
       if (c < 128) {
-        draw_glyph_scaled(d, vp,
-                          x0 + i * FONT_STRIDE * scale, y0,
-                          FONT_5X7[c], scale,
+        draw_glyph_scaled(d, vp, x0 + i * FONT_STRIDE * scale, y0, FONT_5X7[c], scale,
                           IDENTIFY_COLOR.r, IDENTIFY_COLOR.g, IDENTIFY_COLOR.b);
       }
     }
@@ -1224,8 +1664,48 @@ static void render_conn_dot(Hub75Driver &d, int64_t now_us) {
   const int16_t h = static_cast<int16_t>(d.get_height());
   const int64_t last = g_last_rx_us;
   const bool fresh = (last > 0) && (now_us - last < CONN_FRESH_THRESHOLD_US);
-  if (fresh) put_pixel(d,2, h - 2, 0, 80, 16);
-  else       put_pixel(d,2, h - 2, 80, 8, 0);
+  if (fresh)
+    put_pixel(d, 2, h - 2, 0, 80, 16);
+  else
+    put_pixel(d, 2, h - 2, 80, 8, 0);
+#ifdef CONFIG_CC_REMOTE_LINK
+  // Remote-link status row, continuing rightward from the heartbeat dot
+  // (x=2 bridge rx). Two more pixels, two columns apart so they read as
+  // separate dots at P2.5 pitch:
+  //   x=4 Wi-Fi : green = IP acquired, amber = associated but no lease yet,
+  //               red = down; off when the tunnel is disabled.
+  //   x=6 SSH   : blue = session up + remote listener bound,
+  //               purple = connecting / retrying; off when disabled.
+  switch (ssh_tunnel_wifi_state()) {
+  case TunnelWifi::Up:
+    put_pixel(d, 4, h - 2, 0, 80, 16);
+    break;
+  case TunnelWifi::Associated:
+    put_pixel(d, 4, h - 2, 80, 48, 0);
+    break;
+  case TunnelWifi::Down:
+    put_pixel(d, 4, h - 2, 80, 8, 0);
+    break;
+  case TunnelWifi::Off:
+    break;
+  }
+  if (ssh_tunnel_wifi_state() != TunnelWifi::Off) {
+    if (ssh_tunnel_is_connected())
+      put_pixel(d, 6, h - 2, 0, 16, 80);
+    else
+      put_pixel(d, 6, h - 2, 40, 0, 40);
+  }
+#endif
+#ifdef CONFIG_CC_MQTT_LINK
+  //   x=8 MQTT  : teal = connected to the broker,
+  //               purple = connecting / retrying; off when disabled.
+  if (mqtt_link_state() != MqttLinkState::Off) {
+    if (mqtt_link_is_connected())
+      put_pixel(d, 8, h - 2, 0, 60, 50);
+    else
+      put_pixel(d, 8, h - 2, 40, 0, 40);
+  }
+#endif
 }
 
 // ============================================================================
@@ -1248,18 +1728,18 @@ static inline uint8_t add_clamp(uint8_t a, uint8_t b) {
 }
 
 static void render_afk_overlay(Hub75Driver &d) {
-  constexpr int SCALE    = 3;
-  constexpr int GLYPH_H  = FONT_H * SCALE;          // 21
-  constexpr int STRIDE   = FONT_STRIDE * SCALE;     // 18
+  constexpr int SCALE = 3;
+  constexpr int GLYPH_H = FONT_H * SCALE;      // 21
+  constexpr int STRIDE = FONT_STRIDE * SCALE;  // 18
   constexpr const char *TXT = "AFK";
-  constexpr int LEN      = 3;
-  const int text_w       = LEN * STRIDE - SCALE;    // 51
-  const int16_t panel_h  = static_cast<int16_t>(d.get_height());
+  constexpr int LEN = 3;
+  const int text_w = LEN * STRIDE - SCALE;  // 51
+  const int16_t panel_h = static_cast<int16_t>(d.get_height());
 
   for (uint8_t p = 0; p < g_panel_count; p++) {
     const int16_t panel_x0 = static_cast<int16_t>(p * g_panel_width);
-    const int16_t x0       = panel_x0 + (g_panel_width - text_w) / 2;
-    const int16_t y0       = (panel_h - GLYPH_H) / 2;
+    const int16_t x0 = panel_x0 + (g_panel_width - text_w) / 2;
+    const int16_t y0 = (panel_h - GLYPH_H) / 2;
 
     for (int i = 0; i < LEN; i++) {
       const uint8_t *bitmap = FONT_5X7[static_cast<uint8_t>(TXT[i])];
@@ -1273,9 +1753,7 @@ static void render_afk_overlay(Hub75Driver &d) {
               const int x = x0 + i * STRIDE + col * SCALE + dx;
               const int y = y0 + row * SCALE + dy;
               const Rgb bg = shadow_get(x, y);
-              put_pixel(d, x, y,
-                        add_clamp(bg.r, AFK_FG.r),
-                        add_clamp(bg.g, AFK_FG.g),
+              put_pixel(d, x, y, add_clamp(bg.r, AFK_FG.r), add_clamp(bg.g, AFK_FG.g),
                         add_clamp(bg.b, AFK_FG.b));
             }
           }
@@ -1289,14 +1767,12 @@ static void render_afk_overlay(Hub75Driver &d) {
 // Per-slot rendering
 // ======================================================================
 
-static void render_slot(Hub75Driver &d, const Viewport &vp,
-                        const ClientSnapshot &cs, int64_t now_us,
-                        bool ack_active, bool screensaver) {
+static void render_slot(Hub75Driver &d, const Viewport &vp, const ClientSnapshot &cs,
+                        int64_t now_us, bool ack_active, bool screensaver) {
   const Status state = cs.pinned ? cs.state : Status::UNKNOWN;
   const int64_t changed_at = cs.pinned ? cs.state_changed_at_us : 0;
-  const float t_since =
-      (changed_at > 0) ? static_cast<float>(now_us - changed_at) / 1'000'000.0f
-                       : static_cast<float>(now_us) / 1'000'000.0f;
+  const float t_since = (changed_at > 0) ? static_cast<float>(now_us - changed_at) / 1'000'000.0f
+                                         : static_cast<float>(now_us) / 1'000'000.0f;
   // Per-slot ack: only this slot's rendering is muted, and only when
   // it's actually in BLOCKED. Other slots in working/idle/etc. on the
   // same ESP render normally.
@@ -1367,12 +1843,13 @@ extern "C" void app_main() {
   ESP_ERROR_CHECK(nvs_err);
 
   const bool nvs_loaded = nvs_load_config();
-  ESP_LOGI(TAG, "config source: %s (panels=%d first_id=%d %ux%u)",
-           nvs_loaded ? "NVS" : "defaults",
+  ESP_LOGI(TAG, "config source: %s (panels=%d first_id=%d %ux%u)", nvs_loaded ? "NVS" : "defaults",
            g_panel_count, g_first_id, g_panel_width, g_panel_height);
 
-  g_mutex        = xSemaphoreCreateMutex();
+  g_mutex = xSemaphoreCreateMutex();
   g_driver_mutex = xSemaphoreCreateMutex();
+  g_usb_tx_mutex = xSemaphoreCreateMutex();
+  g_reply_buf_mutex = xSemaphoreCreateMutex();
 
   g_driver = new Hub75Driver(build_hub_cfg());
   if (!g_driver->begin()) {
@@ -1382,17 +1859,29 @@ extern "C" void app_main() {
 
   if (!usb_serial_jtag_is_driver_installed()) {
     usb_serial_jtag_driver_config_t usj = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    usj.rx_buffer_size = 1024;
-    usj.tx_buffer_size = 256;
+    usj.rx_buffer_size = 2048;  // v1.5 provision lines (CA PEM) arrive in one burst
+    usj.tx_buffer_size = 2048;  // pong + pubkey replies exceed 256 bytes
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usj));
   }
 
-  // 6 KB stack: handle_ping → send_pong's worst-case frame is ~3.5 KB
-  // (large local pong buffer + snapshot of g_clients + serial_reader's own
-  // line/chunk buffers). 4 KB was right at the edge and overflowed under
-  // the v1.2 full-table pong format.
-  xTaskCreate(serial_reader_task, "serial_rx", 6144, nullptr, 5, nullptr);
-  xTaskCreate(ack_button_task,    "ack_btn",   3072, nullptr, 4, nullptr);
+  // 16 KB stack. 6 KB was sized for the pong path and was "right at the
+  // edge"; wire v1.4 runs keygen on this task (PSA ECC key generation +
+  // mbedTLS PEM writer), which overflowed it on first hardware use and
+  // corrupted the USB driver's tx mutex (assert in xQueueSemaphoreTake).
+  // handle_keygen logs the high-water mark so this can be trimmed with data.
+  xTaskCreate(serial_reader_task, "serial_rx", 16384, nullptr, 5, nullptr);
+  xTaskCreate(ack_button_task, "ack_btn", 3072, nullptr, 4, nullptr);
+
+  // Second ingress: SSH remote-forward tunnel (wire v1.4). Idle until
+  // provisioned over USB; see FIRMWARE.md §8 "Remote link over SSH".
+#ifdef CONFIG_CC_REMOTE_LINK
+  ssh_tunnel_start(ssh_line_handler, remote_link_event_sink);
+#endif
+  // Third ingress: MQTT broker link (wire v1.5). Also idle until
+  // provisioned; shares the Wi-Fi station ssh_tunnel_start set up.
+#ifdef CONFIG_CC_MQTT_LINK
+  mqtt_link_start(mqtt_line_handler);
+#endif
 
   ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));
 
@@ -1457,12 +1946,10 @@ extern "C" void app_main() {
     //     Skipped if nothing is pinned, so a fresh boot doesn't dim
     //     before the user has seen the panel.
     const bool screensaver_eligible = any_pinned && !any_active_state;
-    const bool afk_auto = (g_last_rx_us > 0)
-        && (now - g_last_rx_us) > AFK_AUTO_THRESHOLD_US;
-    const bool screensaver = g_afk_manual
-        || afk_auto
-        || (screensaver_eligible
-            && (now - g_last_activity_us) > SCREENSAVER_TIMEOUT_US);
+    const bool afk_auto = (g_last_rx_us > 0) && (now - g_last_rx_us) > AFK_AUTO_THRESHOLD_US;
+    const bool screensaver =
+        g_afk_manual || afk_auto ||
+        (screensaver_eligible && (now - g_last_activity_us) > SCREENSAVER_TIMEOUT_US);
 
     if (now < identify_until) {
       // Identify display owns the panel until the deadline. Snapshots still
@@ -1485,12 +1972,14 @@ extern "C" void app_main() {
       } else if (half_a.pinned || half_b.pinned) {
         // Split mode: render each half. Unpinned sibling gets a placeholder.
         if (half_a.pinned) {
-          render_slot(*g_driver, viewport_for(p, SLOT_HALF_A), half_a, now, ack_active, screensaver);
+          render_slot(*g_driver, viewport_for(p, SLOT_HALF_A), half_a, now, ack_active,
+                      screensaver);
         } else {
           render_unpinned_placeholder(*g_driver, viewport_for(p, SLOT_HALF_A));
         }
         if (half_b.pinned) {
-          render_slot(*g_driver, viewport_for(p, SLOT_HALF_B), half_b, now, ack_active, screensaver);
+          render_slot(*g_driver, viewport_for(p, SLOT_HALF_B), half_b, now, ack_active,
+                      screensaver);
         } else {
           render_unpinned_placeholder(*g_driver, viewport_for(p, SLOT_HALF_B));
         }

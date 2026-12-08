@@ -3,3 +3,8 @@ dependencies:
     version: '>=5.0'
   esphome/esp-hub75: ^0.3.6
   espressif/cjson: ^1.7.19
+  # esp-mqtt left IDF core in v6.0; the registry package ("mqtt") is the
+  # same code and still provides mqtt_client.h.
+  espressif/mqtt: ^1
+  # (libssh2 is a local component — components/libssh2 — not a registry
+  #  package; see the comment in its CMakeLists.txt for why.)

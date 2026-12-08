@@ -54,6 +54,13 @@ To add a new board, see [`CONTRIBUTING.md`](CONTRIBUTING.md).
   Read this first when picking the project back up after months away.
 - [`main/`](main/) — firmware source. Single-binary ESP-IDF v6.0
   project.
+- **Remote links** — besides USB, the firmware can dial out over
+  Wi-Fi to an SSH server (wire v1.4, `ssh_tunnel.cpp`) or a TLS MQTT
+  broker (wire v1.5, `mqtt_link.cpp`); bridges meet it there when no
+  direct network path exists. Both are idle until provisioned over
+  USB and both are compile-time optional (`CC_REMOTE_LINK`,
+  `CC_MQTT_LINK` in `main/Kconfig.projbuild`). Protocol and broker
+  setup live in the wire-protocol spec above.
 
 For the system architecture (how the plugin, bridge, and this firmware
 fit together), see the [plugin repo's README][plugin].
@@ -65,12 +72,18 @@ fit together), see the [plugin repo's README][plugin].
 You'll need [ESP-IDF v6.0](https://docs.espressif.com/projects/esp-idf/en/v6.0/esp32s3/get-started/) installed, exported into your shell, and a supported board plugged in.
 
 ```sh
-# Default build is for the SparkFun Thing Plus.
+# Each board needs its PSRAM-mode overlay alongside sdkconfig.defaults
+# (quad on the Thing Plus, octal on the Lonely Binary). SDKCONFIG_DEFAULTS
+# is only read when sdkconfig is (re)generated, so run `idf.py fullclean`
+# when switching boards or after the defaults change.
 idf.py set-target esp32s3
-idf.py build flash monitor
 
-# To target a different board:
-idf.py build -DBOARD_NAME=BOARD_LONELY_BINARY_N16R8_GOLD flash monitor
+# SparkFun Thing Plus (the default BOARD_NAME):
+idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.board.thing_plus" build flash monitor
+
+# Lonely Binary N16R8:
+idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.board.lonely_binary_n16r8" \
+       -DBOARD_NAME=BOARD_LONELY_BINARY_N16R8_GOLD build flash monitor
 ```
 
 The `BOARD_NAME` macros are defined in [`main/board_config.h`](main/board_config.h).
