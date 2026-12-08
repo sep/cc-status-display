@@ -32,4 +32,30 @@ menu "ClaudePanel remote link"
         depends on CC_REMOTE_LINK
         default n
 
+    config CC_MQTT_LINK
+        bool "Compile in the MQTT remote link (esp-mqtt over TLS)"
+        depends on CC_REMOTE_LINK
+        default y
+        help
+            Third ingress (wire v1.5, FIRMWARE.md §8 "Remote link over
+            MQTT"): the display dials out to a user-controlled MQTT
+            broker over TLS and bridges meet it there. Idle until
+            provisioned over USB. Shares the Wi-Fi station with the SSH
+            link, which is why it sits under CC_REMOTE_LINK.
+
+    config CC_MQTT_TASK_STACK
+        int "esp-mqtt task stack size (bytes)"
+        depends on CC_MQTT_LINK
+        range 6144 65536
+        default 10240
+        help
+            The firmware's line handler (pong building, cJSON parsing,
+            even a configure's driver swap) runs on esp-mqtt's event
+            task, so it gets headroom over esp-mqtt's 6 KB default.
+
+    config CC_MQTT_RECONNECT_MS
+        int "Reconnect delay after a failed or dropped connection (ms)"
+        depends on CC_MQTT_LINK
+        default 5000
+
 endmenu

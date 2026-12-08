@@ -22,28 +22,38 @@
 // also from the tunnel task — the sink must be thread-safe.
 // ============================================================================
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 #include <stddef.h>
 
 struct SshClient;  // opaque; valid only for the duration of the handler call
 
 using SshLineHandler = void (*)(const char *line, size_t len, SshClient *reply_to);
-using SshEventSink   = void (*)(const char *json_line, size_t len);
+using SshEventSink = void (*)(const char *json_line, size_t len);
 
 enum class TunnelWifi { Off, Down, Associated, Up };
-enum class TunnelSsh  { Off, WaitingWifi, Connecting, HostkeyMismatch, AuthFailed,
-                        ForwardRefused, Listening, Down };
+enum class TunnelSsh {
+  Off,
+  WaitingWifi,
+  Connecting,
+  HostkeyMismatch,
+  AuthFailed,
+  ForwardRefused,
+  Listening,
+  Down
+};
 
 struct TunnelStatus {
   TunnelWifi wifi;
-  TunnelSsh  ssh;
-  int        clients;
-  int        rssi;             // valid when wifi == Up/Associated
-  char       ip[16];           // "" until an address is held
-  char       mac[18];
-  char       last_error[96];   // "" when none
-  char       hostkey_fp[64];   // last host key seen, "" if never
-  bool       hostkey_pinned;
-  int        hostkey_match;    // -1 unknown/unpinned, 0 mismatch, 1 match
+  TunnelSsh ssh;
+  int clients;
+  int rssi;     // valid when wifi == Up/Associated
+  char ip[16];  // "" until an address is held
+  char mac[18];
+  char last_error[96];  // "" when none
+  char hostkey_fp[64];  // last host key seen, "" if never
+  bool hostkey_pinned;
+  int hostkey_match;  // -1 unknown/unpinned, 0 mismatch, 1 match
 };
 
 // Initialise Wi-Fi driver + tunnel task. Does nothing visible until NVS says
@@ -51,18 +61,26 @@ struct TunnelStatus {
 void ssh_tunnel_start(SshLineHandler handler, SshEventSink events);
 
 // Re-read NVS and apply: join/leave Wi-Fi, (re)start or stop the SSH link.
-// Safe to call from any task.
+// Safe to call from any task. The Wi-Fi station is shared with the MQTT
+// link (wire v1.5): it is up whenever Wi-Fi is provisioned and either
+// link is enabled.
 void ssh_tunnel_apply_config();
+
+// Shared Wi-Fi station state, for the MQTT link's connect gate. The event
+// group is created by ssh_tunnel_start (null before it); the bit is set
+// while the station holds an IP address.
+EventGroupHandle_t tunnel_wifi_events();
+inline constexpr EventBits_t TUNNEL_WIFI_CONNECTED_BIT = 1 << 0;
 
 // Write raw bytes back to the client a line arrived from. Only valid from
 // inside the SshLineHandler callback (same task).
 bool ssh_tunnel_write(SshClient *client, const char *buf, size_t n);
 
-bool       ssh_tunnel_is_connected();   // session up + remote listener bound
+bool ssh_tunnel_is_connected();  // session up + remote listener bound
 TunnelWifi ssh_tunnel_wifi_state();
-TunnelSsh  ssh_tunnel_ssh_state();
-int        ssh_tunnel_client_count();
-void       ssh_tunnel_status(TunnelStatus &out);
+TunnelSsh ssh_tunnel_ssh_state();
+int ssh_tunnel_client_count();
+void ssh_tunnel_status(TunnelStatus &out);
 
 const char *tunnel_wifi_name(TunnelWifi s);
 const char *tunnel_ssh_name(TunnelSsh s);

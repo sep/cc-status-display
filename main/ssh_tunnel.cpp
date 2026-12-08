@@ -42,24 +42,36 @@ static const char *TAG = "ssh-tunnel";
 
 const char *tunnel_wifi_name(TunnelWifi s) {
   switch (s) {
-    case TunnelWifi::Off:        return "off";
-    case TunnelWifi::Down:       return "down";
-    case TunnelWifi::Associated: return "associated";
-    case TunnelWifi::Up:         return "up";
+  case TunnelWifi::Off:
+    return "off";
+  case TunnelWifi::Down:
+    return "down";
+  case TunnelWifi::Associated:
+    return "associated";
+  case TunnelWifi::Up:
+    return "up";
   }
   return "?";
 }
 
 const char *tunnel_ssh_name(TunnelSsh s) {
   switch (s) {
-    case TunnelSsh::Off:             return "off";
-    case TunnelSsh::WaitingWifi:     return "waiting_wifi";
-    case TunnelSsh::Connecting:      return "connecting";
-    case TunnelSsh::HostkeyMismatch: return "hostkey_mismatch";
-    case TunnelSsh::AuthFailed:      return "auth_failed";
-    case TunnelSsh::ForwardRefused:  return "forward_refused";
-    case TunnelSsh::Listening:       return "listening";
-    case TunnelSsh::Down:            return "down";
+  case TunnelSsh::Off:
+    return "off";
+  case TunnelSsh::WaitingWifi:
+    return "waiting_wifi";
+  case TunnelSsh::Connecting:
+    return "connecting";
+  case TunnelSsh::HostkeyMismatch:
+    return "hostkey_mismatch";
+  case TunnelSsh::AuthFailed:
+    return "auth_failed";
+  case TunnelSsh::ForwardRefused:
+    return "forward_refused";
+  case TunnelSsh::Listening:
+    return "listening";
+  case TunnelSsh::Down:
+    return "down";
   }
   return "?";
 }
@@ -95,7 +107,8 @@ static void *ssh2_alloc(size_t count, void **abstract) {
 
 static void *ssh2_realloc(void *ptr, size_t count, void **abstract) {
   (void)abstract;
-  void *p = heap_caps_realloc_prefer(ptr, count, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+  void *p =
+      heap_caps_realloc_prefer(ptr, count, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
   if (!p && count) {
     ESP_LOGE(TAG, "libssh2 realloc(%u) FAILED", (unsigned)count);
     log_heap("realloc-fail");
@@ -112,13 +125,13 @@ static void ssh2_free(void *ptr, void **abstract) {
 // Runtime state exposed to tunnel_status / the status pixels
 // ----------------------------------------------------------------------------
 
-static volatile TunnelSsh s_ssh_state      = TunnelSsh::Off;
-static volatile uint32_t  s_cfg_gen        = 0;      // bumped by ssh_tunnel_apply_config()
-static char               s_last_error[96] = {0};
-static char               s_ip[16]         = {0};
-static char               s_hostkey_fp[64] = {0};
-static volatile int       s_hostkey_match  = -1;
-static SshEventSink       s_events         = nullptr;
+static volatile TunnelSsh s_ssh_state = TunnelSsh::Off;
+static volatile uint32_t s_cfg_gen = 0;  // bumped by ssh_tunnel_apply_config()
+static char s_last_error[96] = {0};
+static char s_ip[16] = {0};
+static char s_hostkey_fp[64] = {0};
+static volatile int s_hostkey_match = -1;
+static SshEventSink s_events = nullptr;
 
 static void set_error(const char *msg) {
   strncpy(s_last_error, msg ? msg : "", sizeof(s_last_error) - 1);
@@ -131,8 +144,12 @@ static void set_error(const char *msg) {
 
 static EventGroupHandle_t s_wifi_eg = nullptr;
 static volatile TunnelWifi s_wifi_state = TunnelWifi::Off;
-static volatile bool       s_wifi_started = false;
-static constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
+static volatile bool s_wifi_started = false;
+static constexpr EventBits_t WIFI_CONNECTED_BIT = TUNNEL_WIFI_CONNECTED_BIT;
+
+EventGroupHandle_t tunnel_wifi_events() {
+  return s_wifi_eg;
+}
 
 static void wifi_event_handler(void *, esp_event_base_t base, int32_t id, void *data) {
   if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -148,7 +165,8 @@ static void wifi_event_handler(void *, esp_event_base_t base, int32_t id, void *
     const auto *e = static_cast<wifi_event_sta_disconnected_t *>(data);
     s_ip[0] = '\0';
     if (s_wifi_started) {
-      ESP_LOGW(TAG, "wifi disconnected: reason %d, rssi %d; reconnecting", (int)e->reason, (int)e->rssi);
+      ESP_LOGW(TAG, "wifi disconnected: reason %d, rssi %d; reconnecting", (int)e->reason,
+               (int)e->rssi);
       esp_wifi_connect();
     } else {
       s_wifi_state = TunnelWifi::Off;
@@ -157,8 +175,10 @@ static void wifi_event_handler(void *, esp_event_base_t base, int32_t id, void *
     s_wifi_state = TunnelWifi::Associated;
     wifi_ap_record_t ap = {};
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
-      ESP_LOGI(TAG, "wifi associated: rssi %d dBm, channel %d, phy %s%s%s; waiting for a DHCP lease",
-               (int)ap.rssi, (int)ap.primary, ap.phy_11b ? "b" : "", ap.phy_11g ? "g" : "", ap.phy_11n ? "n" : "");
+      ESP_LOGI(TAG,
+               "wifi associated: rssi %d dBm, channel %d, phy %s%s%s; waiting for a DHCP lease",
+               (int)ap.rssi, (int)ap.primary, ap.phy_11b ? "b" : "", ap.phy_11g ? "g" : "",
+               ap.phy_11n ? "n" : "");
   } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
     const auto *e = static_cast<ip_event_got_ip_t *>(data);
     ESP_LOGI(TAG, "wifi up, ip " IPSTR, IP2STR(&e->ip_info.ip));
@@ -175,17 +195,21 @@ static void wifi_init_once() {
   esp_netif_create_default_wifi_sta();
   wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
-  ESP_ERROR_CHECK(esp_event_handler_instance_register(
-      WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, nullptr, nullptr));
-  ESP_ERROR_CHECK(esp_event_handler_instance_register(
-      IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, nullptr, nullptr));
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                      &wifi_event_handler, nullptr, nullptr));
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                      &wifi_event_handler, nullptr, nullptr));
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 }
 
 // Bring the station in line with the stored config: join, re-join with new
 // credentials, or leave. Safe from any task (esp_wifi_* are thread-safe).
+// The station is shared with the MQTT link (v1.5): wanted while Wi-Fi is
+// provisioned and either link is enabled.
 static void wifi_apply(const RemoteLinkConfig &cfg) {
-  if (!cfg.enabled || !cfg.wifi_complete()) {
+  MqttLinkConfig mqtt;
+  remote_link_load_mqtt(mqtt);
+  if ((!cfg.enabled && !mqtt.enabled) || !cfg.wifi_complete()) {
     if (s_wifi_started) {
       s_wifi_started = false;
       esp_wifi_disconnect();
@@ -218,28 +242,28 @@ static void wifi_apply(const RemoteLinkConfig &cfg) {
 // Session state
 // ----------------------------------------------------------------------------
 
-static constexpr int    MAX_CLIENTS = 4;
+static constexpr int MAX_CLIENTS = 4;
 static constexpr size_t SSH_LINE_MAX = 512;  // mirrors serial_reader_task
 
 struct SshClient {
-  LIBSSH2_CHANNEL *ch  = nullptr;
-  size_t           len = 0;
-  char             line[SSH_LINE_MAX];
+  LIBSSH2_CHANNEL *ch = nullptr;
+  size_t len = 0;
+  char line[SSH_LINE_MAX];
 };
 
-static SshClient         s_clients[MAX_CLIENTS];
-static LIBSSH2_SESSION  *s_session   = nullptr;
-static LIBSSH2_LISTENER *s_listener  = nullptr;
-static int               s_sock      = -1;
-static volatile bool     s_connected = false;
-static volatile int      s_nclients  = 0;
-static SshLineHandler    s_handler   = nullptr;
+static SshClient s_clients[MAX_CLIENTS];
+static LIBSSH2_SESSION *s_session = nullptr;
+static LIBSSH2_LISTENER *s_listener = nullptr;
+static int s_sock = -1;
+static volatile bool s_connected = false;
+static volatile int s_nclients = 0;
+static SshLineHandler s_handler = nullptr;
 
 static const char *last_error() {
   static char fallback[] = "(no session)";
   if (!s_session) return fallback;
   char *msg = nullptr;
-  int   len = 0;
+  int len = 0;
   libssh2_session_last_error(s_session, &msg, &len, 0);
   return msg ? msg : "(no message)";
 }
@@ -248,17 +272,17 @@ static const char *last_error() {
 // per-channel or transient (EAGAIN, channel-unknown from a benign accept poll).
 static bool is_fatal(int err) {
   switch (err) {
-    case LIBSSH2_ERROR_SOCKET_RECV:
-    case LIBSSH2_ERROR_SOCKET_SEND:
-    case LIBSSH2_ERROR_SOCKET_DISCONNECT:
-    case LIBSSH2_ERROR_SOCKET_TIMEOUT:
-    case LIBSSH2_ERROR_BAD_SOCKET:
-    case LIBSSH2_ERROR_PROTO:
-    case LIBSSH2_ERROR_DECRYPT:
-    case LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE:
-      return true;
-    default:
-      return false;
+  case LIBSSH2_ERROR_SOCKET_RECV:
+  case LIBSSH2_ERROR_SOCKET_SEND:
+  case LIBSSH2_ERROR_SOCKET_DISCONNECT:
+  case LIBSSH2_ERROR_SOCKET_TIMEOUT:
+  case LIBSSH2_ERROR_BAD_SOCKET:
+  case LIBSSH2_ERROR_PROTO:
+  case LIBSSH2_ERROR_DECRYPT:
+  case LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE:
+    return true;
+  default:
+    return false;
   }
 }
 
@@ -271,14 +295,16 @@ static void fingerprint_b64(const char *hash, char *out, size_t cap) {
     snprintf(out, cap, "(encode failed)");
     return;
   }
-  while (olen > 0 && out[olen - 1] == '=') out[--olen] = '\0';
+  while (olen > 0 && out[olen - 1] == '=')
+    out[--olen] = '\0';
 }
 
 static bool fingerprint_matches(const char *actual_b64, const char *expected) {
   if (strncmp(expected, "SHA256:", 7) == 0) expected += 7;
   const size_t n = strlen(expected);
   size_t m = n;
-  while (m > 0 && expected[m - 1] == '=') m--;  // tolerate padded form
+  while (m > 0 && expected[m - 1] == '=')
+    m--;  // tolerate padded form
   return strlen(actual_b64) == m && strncmp(actual_b64, expected, m) == 0;
 }
 
@@ -286,7 +312,7 @@ static int tcp_connect(const char *host, int port) {
   char portstr[8];
   snprintf(portstr, sizeof(portstr), "%d", port);
   addrinfo hints = {};
-  hints.ai_family   = AF_INET;
+  hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
   addrinfo *res = nullptr;
   const int rc = getaddrinfo(host, portstr, &hints, &res);
@@ -322,7 +348,7 @@ static void close_client(SshClient &c, const char *why) {
   libssh2_session_set_timeout(s_session, 2000);
   libssh2_channel_free(c.ch);
   libssh2_session_set_blocking(s_session, 0);
-  c.ch  = nullptr;
+  c.ch = nullptr;
   c.len = 0;
   s_nclients = s_nclients - 1;
 }
@@ -333,14 +359,24 @@ static void teardown() {
     libssh2_session_set_blocking(s_session, 1);
     libssh2_session_set_timeout(s_session, 2000);
     for (auto &c : s_clients) {
-      if (c.ch) { libssh2_channel_free(c.ch); c.ch = nullptr; c.len = 0; }
+      if (c.ch) {
+        libssh2_channel_free(c.ch);
+        c.ch = nullptr;
+        c.len = 0;
+      }
     }
-    if (s_listener) { libssh2_channel_forward_cancel(s_listener); s_listener = nullptr; }
+    if (s_listener) {
+      libssh2_channel_forward_cancel(s_listener);
+      s_listener = nullptr;
+    }
     libssh2_session_disconnect(s_session, "claudepanel: reconnecting");
     libssh2_session_free(s_session);
     s_session = nullptr;
   }
-  if (s_sock >= 0) { close(s_sock); s_sock = -1; }
+  if (s_sock >= 0) {
+    close(s_sock);
+    s_sock = -1;
+  }
   s_nclients = 0;
 }
 
@@ -349,7 +385,11 @@ static void teardown() {
 static bool session_up(const RemoteLinkConfig &cfg) {
   s_ssh_state = TunnelSsh::Connecting;
   s_sock = tcp_connect(cfg.host, cfg.port);
-  if (s_sock < 0) { set_error("tcp connect failed"); s_ssh_state = TunnelSsh::Down; return false; }
+  if (s_sock < 0) {
+    set_error("tcp connect failed");
+    s_ssh_state = TunnelSsh::Down;
+    return false;
+  }
 
   log_heap("before-session");
   s_session = libssh2_session_init_ex(ssh2_alloc, ssh2_free, ssh2_realloc, nullptr);
@@ -382,7 +422,7 @@ static bool session_up(const RemoteLinkConfig &cfg) {
   if (hash) fingerprint_b64(hash, fp, sizeof(fp));
   snprintf(s_hostkey_fp, sizeof(s_hostkey_fp), "SHA256:%s", fp);
   const bool pinned = cfg.hostkey_fp[0] != '\0';
-  const bool match  = pinned && hash && fingerprint_matches(fp, cfg.hostkey_fp);
+  const bool match = pinned && hash && fingerprint_matches(fp, cfg.hostkey_fp);
   s_hostkey_match = pinned ? (match ? 1 : 0) : -1;
   ESP_LOGI(TAG, "server host key %s (%s)", s_hostkey_fp,
            pinned ? (match ? "pinned, match" : "PINNED, MISMATCH") : "not pinned");
@@ -390,11 +430,11 @@ static bool session_up(const RemoteLinkConfig &cfg) {
     char ev[256];
     const char *kt = libssh2_session_methods(s_session, LIBSSH2_METHOD_HOSTKEY);
     const int n = snprintf(ev, sizeof(ev),
-        "{\"type\":\"hostkey_seen\",\"fingerprint\":\"%s\",\"keytype\":\"%s\","
-        "\"pinned\":%s,\"match\":%s,\"uptime_ms\":%lld}\n",
-        s_hostkey_fp, kt ? kt : "?", pinned ? "true" : "false",
-        pinned ? (match ? "true" : "false") : "null",
-        static_cast<long long>(esp_timer_get_time() / 1000));
+                           "{\"type\":\"hostkey_seen\",\"fingerprint\":\"%s\",\"keytype\":\"%s\","
+                           "\"pinned\":%s,\"match\":%s,\"uptime_ms\":%lld}\n",
+                           s_hostkey_fp, kt ? kt : "?", pinned ? "true" : "false",
+                           pinned ? (match ? "true" : "false") : "null",
+                           static_cast<long long>(esp_timer_get_time() / 1000));
     if (n > 0 && n < static_cast<int>(sizeof(ev))) s_events(ev, static_cast<size_t>(n));
   }
   if (pinned && !match) {
@@ -413,8 +453,8 @@ static bool session_up(const RemoteLinkConfig &cfg) {
   const size_t publen = remote_link_pubkey_line(pub, sizeof(pub));
   int auth_rc = -1;
   if (pemlen && publen)
-    auth_rc = libssh2_userauth_publickey_frommemory(s_session, cfg.user, strlen(cfg.user),
-                                                    pub, publen, pem, pemlen, nullptr);
+    auth_rc = libssh2_userauth_publickey_frommemory(s_session, cfg.user, strlen(cfg.user), pub,
+                                                    publen, pem, pemlen, nullptr);
   memset(pem, 0, sizeof(pem));
   if (auth_rc != 0) {
     ESP_LOGE(TAG, "publickey auth failed for '%s': %s", cfg.user,
@@ -431,13 +471,14 @@ static bool session_up(const RemoteLinkConfig &cfg) {
   libssh2_keepalive_config(s_session, 1, 15);
 
   int bound = 0;
-  s_listener = libssh2_channel_forward_listen_ex(s_session, "localhost",
-                                                 cfg.listen_port, &bound, MAX_CLIENTS);
+  s_listener = libssh2_channel_forward_listen_ex(s_session, "localhost", cfg.listen_port, &bound,
+                                                 MAX_CLIENTS);
   if (!s_listener) {
-    ESP_LOGE(TAG, "remote forward on localhost:%d refused: %s — usually the port is "
-                  "already held by another session (a previous instance of this device "
-                  "that dropped off Wi-Fi? set ClientAliveInterval on the server), else "
-                  "check permitlisten= in authorized_keys / AllowTcpForwarding",
+    ESP_LOGE(TAG,
+             "remote forward on localhost:%d refused: %s — usually the port is "
+             "already held by another session (a previous instance of this device "
+             "that dropped off Wi-Fi? set ClientAliveInterval on the server), else "
+             "check permitlisten= in authorized_keys / AllowTcpForwarding",
              cfg.listen_port, last_error());
     set_error("forward refused (port in use?)");
     s_ssh_state = TunnelSsh::ForwardRefused;
@@ -447,7 +488,8 @@ static bool session_up(const RemoteLinkConfig &cfg) {
   ESP_LOGI(TAG, "remote forward listening on %s:localhost:%d", cfg.host, bound);
   log_heap("listening");
   ESP_LOGI(TAG, "ssh task stack high-water mark: %u bytes free of %d",
-           (unsigned)uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t), CONFIG_CC_SSH_TASK_STACK);
+           (unsigned)uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t),
+           CONFIG_CC_SSH_TASK_STACK);
 
   libssh2_session_set_blocking(s_session, 0);
   set_error("");
@@ -477,7 +519,11 @@ static bool service_once() {
   // 1) Accept any newly-forwarded connection.
   if (LIBSSH2_CHANNEL *ch = libssh2_channel_forward_accept(s_listener)) {
     SshClient *slot = nullptr;
-    for (auto &c : s_clients) if (!c.ch) { slot = &c; break; }
+    for (auto &c : s_clients)
+      if (!c.ch) {
+        slot = &c;
+        break;
+      }
     if (!slot) {
       ESP_LOGW(TAG, "refusing client: all %d slots busy", MAX_CLIENTS);
       libssh2_session_set_blocking(s_session, 1);
@@ -485,11 +531,11 @@ static bool service_once() {
       libssh2_channel_free(ch);
       libssh2_session_set_blocking(s_session, 0);
     } else {
-      slot->ch  = ch;
+      slot->ch = ch;
       slot->len = 0;
       s_nclients = s_nclients + 1;
-      ESP_LOGI(TAG, "client %d connected (%d active)",
-               static_cast<int>(slot - s_clients), static_cast<int>(s_nclients));
+      ESP_LOGI(TAG, "client %d connected (%d active)", static_cast<int>(slot - s_clients),
+               static_cast<int>(s_nclients));
     }
   } else {
     const int err = libssh2_session_last_errno(s_session);
@@ -561,7 +607,8 @@ static void ssh_task(void *) {
     const uint32_t gen = s_cfg_gen;
     RemoteLinkConfig cfg;
     remote_link_load(cfg);
-    const bool ready = cfg.enabled && cfg.wifi_complete() && cfg.ssh_complete() && remote_link_has_key();
+    const bool ready =
+        cfg.enabled && cfg.wifi_complete() && cfg.ssh_complete() && remote_link_has_key();
     if (!ready) {
       s_ssh_state = TunnelSsh::Off;
       if (cfg.enabled)
@@ -569,18 +616,21 @@ static void ssh_task(void *) {
                  cfg.wifi_complete() ? "" : "no wifi; ",
                  cfg.ssh_complete() ? "" : "no ssh settings; ",
                  remote_link_has_key() ? "" : "no key");
-      while (gen == s_cfg_gen) vTaskDelay(pdMS_TO_TICKS(500));
+      while (gen == s_cfg_gen)
+        vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
 
     s_ssh_state = TunnelSsh::WaitingWifi;
     int64_t last_nag = esp_timer_get_time();
-    while (gen == s_cfg_gen &&
-           !(xEventGroupWaitBits(s_wifi_eg, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE,
-                                 pdMS_TO_TICKS(1000)) & WIFI_CONNECTED_BIT)) {
+    while (gen == s_cfg_gen && !(xEventGroupWaitBits(s_wifi_eg, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE,
+                                                     pdMS_TO_TICKS(1000)) &
+                                 WIFI_CONNECTED_BIT)) {
       if (esp_timer_get_time() - last_nag > 15LL * 1000 * 1000) {
         last_nag = esp_timer_get_time();
-        ESP_LOGW(TAG, "still no IP address; if this persists, check the AP's DHCP lease table for this MAC");
+        ESP_LOGW(
+            TAG,
+            "still no IP address; if this persists, check the AP's DHCP lease table for this MAC");
       }
     }
     if (gen != s_cfg_gen) continue;
@@ -596,8 +646,12 @@ static void ssh_task(void *) {
       teardown();
       if (s_ssh_state == TunnelSsh::Listening) s_ssh_state = TunnelSsh::Down;
     }
-    if (gen != s_cfg_gen) { ESP_LOGI(TAG, "reconfigured; restarting link"); continue; }
-    ESP_LOGW(TAG, "session down (%s); retry in %d ms", tunnel_ssh_name(s_ssh_state), CONFIG_CC_SSH_RECONNECT_MS);
+    if (gen != s_cfg_gen) {
+      ESP_LOGI(TAG, "reconfigured; restarting link");
+      continue;
+    }
+    ESP_LOGW(TAG, "session down (%s); retry in %d ms", tunnel_ssh_name(s_ssh_state),
+             CONFIG_CC_SSH_RECONNECT_MS);
     vTaskDelay(pdMS_TO_TICKS(CONFIG_CC_SSH_RECONNECT_MS));
   }
 }
@@ -608,7 +662,7 @@ static void ssh_task(void *) {
 
 void ssh_tunnel_start(SshLineHandler handler, SshEventSink events) {
   s_handler = handler;
-  s_events  = events;
+  s_events = events;
   log_heap("boot");
 #ifdef CONFIG_SPIRAM
   if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
@@ -622,16 +676,19 @@ void ssh_tunnel_start(SshLineHandler handler, SshEventSink events) {
   wifi_init_once();
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
-  ESP_LOGI(TAG, "sta mac %02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  ESP_LOGI(TAG, "sta mac %02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4],
+           mac[5]);
 
   RemoteLinkConfig cfg;
   remote_link_load(cfg);
   ESP_LOGI(TAG, "remote link: %s%s", cfg.enabled ? "enabled" : "disabled",
            cfg.enabled && !(cfg.wifi_complete() && cfg.ssh_complete() && remote_link_has_key())
-               ? " (incomplete — provision over USB)" : "");
+               ? " (incomplete — provision over USB)"
+               : "");
   wifi_apply(cfg);
 
-  if (xTaskCreate(ssh_task, "ssh_tunnel", CONFIG_CC_SSH_TASK_STACK, nullptr, 4, nullptr) != pdPASS) {
+  if (xTaskCreate(ssh_task, "ssh_tunnel", CONFIG_CC_SSH_TASK_STACK, nullptr, 4, nullptr) !=
+      pdPASS) {
     ESP_LOGE(TAG, "failed to create ssh task (stack %d bytes)", CONFIG_CC_SSH_TASK_STACK);
   }
 }
@@ -640,12 +697,12 @@ void ssh_tunnel_apply_config() {
   RemoteLinkConfig cfg;
   remote_link_load(cfg);
   wifi_apply(cfg);
-  s_cfg_gen = s_cfg_gen + 1;   // the tunnel task notices and restarts
+  s_cfg_gen = s_cfg_gen + 1;  // the tunnel task notices and restarts
 }
 
 bool ssh_tunnel_write(SshClient *client, const char *buf, size_t n) {
   if (!client || !client->ch) return false;
-  size_t        off      = 0;
+  size_t off = 0;
   const int64_t deadline = esp_timer_get_time() + 500 * 1000;
   while (off < n) {
     const ssize_t w = libssh2_channel_write(client->ch, buf + off, n - off);
@@ -660,17 +717,25 @@ bool ssh_tunnel_write(SshClient *client, const char *buf, size_t n) {
   return true;
 }
 
-bool       ssh_tunnel_is_connected() { return s_connected; }
-TunnelWifi ssh_tunnel_wifi_state()   { return s_wifi_state; }
-TunnelSsh  ssh_tunnel_ssh_state()    { return s_ssh_state; }
-int        ssh_tunnel_client_count() { return s_nclients; }
+bool ssh_tunnel_is_connected() {
+  return s_connected;
+}
+TunnelWifi ssh_tunnel_wifi_state() {
+  return s_wifi_state;
+}
+TunnelSsh ssh_tunnel_ssh_state() {
+  return s_ssh_state;
+}
+int ssh_tunnel_client_count() {
+  return s_nclients;
+}
 
 void ssh_tunnel_status(TunnelStatus &o) {
   o = TunnelStatus{};
-  o.wifi    = s_wifi_state;
-  o.ssh     = s_ssh_state;
+  o.wifi = s_wifi_state;
+  o.ssh = s_ssh_state;
   o.clients = s_nclients;
-  o.rssi    = 0;
+  o.rssi = 0;
   if (o.wifi == TunnelWifi::Up || o.wifi == TunnelWifi::Associated) {
     wifi_ap_record_t ap = {};
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) o.rssi = ap.rssi;
@@ -678,13 +743,14 @@ void ssh_tunnel_status(TunnelStatus &o) {
   strncpy(o.ip, s_ip, sizeof(o.ip) - 1);
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
-  snprintf(o.mac, sizeof(o.mac), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  snprintf(o.mac, sizeof(o.mac), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3],
+           mac[4], mac[5]);
   strncpy(o.last_error, s_last_error, sizeof(o.last_error) - 1);
   strncpy(o.hostkey_fp, s_hostkey_fp, sizeof(o.hostkey_fp) - 1);
   RemoteLinkConfig cfg;
   remote_link_load(cfg);
   o.hostkey_pinned = cfg.hostkey_fp[0] != '\0';
-  o.hostkey_match  = s_hostkey_match;
+  o.hostkey_match = s_hostkey_match;
 }
 
 int ssh_tunnel_json_status(char *out, size_t cap) {
@@ -698,7 +764,8 @@ int ssh_tunnel_json_status(char *out, size_t cap) {
   json_escape(cfg.user, user, sizeof(user));
   json_escape(st.last_error, err, sizeof(err));
   const bool provisioned = cfg.wifi_complete() && cfg.ssh_complete();
-  const int n = snprintf(out, cap,
+  const int n = snprintf(
+      out, cap,
       "{\"type\":\"tunnel_status\","
       "\"enabled\":%s,\"provisioned\":%s,\"has_key\":%s,\"hostkey_pinned\":%s,"
       "\"wifi\":{\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"mac\":\"%s\"},"
@@ -707,17 +774,16 @@ int ssh_tunnel_json_status(char *out, size_t cap) {
       "\"uptime_ms\":%lld}\n",
       cfg.enabled ? "true" : "false", provisioned ? "true" : "false",
       remote_link_has_key() ? "true" : "false", st.hostkey_pinned ? "true" : "false",
-      tunnel_wifi_name(st.wifi), ssid, st.ip, st.rssi, st.mac,
-      tunnel_ssh_name(st.ssh), host, cfg.port, user, cfg.listen_port,
-      st.clients, st.hostkey_fp,
-      st.last_error[0] ? "\"" : "null", err, st.last_error[0] ? "\"" : "",
-      static_cast<long long>(esp_timer_get_time() / 1000));
+      tunnel_wifi_name(st.wifi), ssid, st.ip, st.rssi, st.mac, tunnel_ssh_name(st.ssh), host,
+      cfg.port, user, cfg.listen_port, st.clients, st.hostkey_fp, st.last_error[0] ? "\"" : "null",
+      err, st.last_error[0] ? "\"" : "", static_cast<long long>(esp_timer_get_time() / 1000));
   return (n > 0 && static_cast<size_t>(n) < cap) ? n : 0;
 }
 
 int ssh_tunnel_json_summary(char *out, size_t cap) {
-  const int n = snprintf(out, cap, "\"tunnel\":{\"wifi\":\"%s\",\"ssh\":\"%s\",\"clients\":%d},",
-                         tunnel_wifi_name(s_wifi_state), tunnel_ssh_name(s_ssh_state), (int)s_nclients);
+  const int n =
+      snprintf(out, cap, "\"tunnel\":{\"wifi\":\"%s\",\"ssh\":\"%s\",\"clients\":%d},",
+               tunnel_wifi_name(s_wifi_state), tunnel_ssh_name(s_ssh_state), (int)s_nclients);
   return (n > 0 && static_cast<size_t>(n) < cap) ? n : 0;
 }
 
@@ -726,14 +792,33 @@ int ssh_tunnel_json_summary(char *out, size_t cap) {
 void ssh_tunnel_start(SshLineHandler, SshEventSink) {
   ESP_LOGI(TAG, "remote link not compiled in (CONFIG_CC_REMOTE_LINK=n)");
 }
-void       ssh_tunnel_apply_config() {}
-bool       ssh_tunnel_write(SshClient *, const char *, size_t) { return false; }
-bool       ssh_tunnel_is_connected() { return false; }
-TunnelWifi ssh_tunnel_wifi_state()   { return TunnelWifi::Off; }
-TunnelSsh  ssh_tunnel_ssh_state()    { return TunnelSsh::Off; }
-int        ssh_tunnel_client_count() { return 0; }
-void       ssh_tunnel_status(TunnelStatus &o) { o = TunnelStatus{}; }
-int        ssh_tunnel_json_status(char *, size_t) { return 0; }
-int        ssh_tunnel_json_summary(char *, size_t) { return 0; }
+EventGroupHandle_t tunnel_wifi_events() {
+  return nullptr;
+}
+void ssh_tunnel_apply_config() {}
+bool ssh_tunnel_write(SshClient *, const char *, size_t) {
+  return false;
+}
+bool ssh_tunnel_is_connected() {
+  return false;
+}
+TunnelWifi ssh_tunnel_wifi_state() {
+  return TunnelWifi::Off;
+}
+TunnelSsh ssh_tunnel_ssh_state() {
+  return TunnelSsh::Off;
+}
+int ssh_tunnel_client_count() {
+  return 0;
+}
+void ssh_tunnel_status(TunnelStatus &o) {
+  o = TunnelStatus{};
+}
+int ssh_tunnel_json_status(char *, size_t) {
+  return 0;
+}
+int ssh_tunnel_json_summary(char *, size_t) {
+  return 0;
+}
 
 #endif  // CONFIG_CC_REMOTE_LINK

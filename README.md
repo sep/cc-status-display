@@ -54,6 +54,13 @@ To add a new board, see [`CONTRIBUTING.md`](CONTRIBUTING.md).
   Read this first when picking the project back up after months away.
 - [`main/`](main/) — firmware source. Single-binary ESP-IDF v6.0
   project.
+- **Remote links** — besides USB, the firmware can dial out over
+  Wi-Fi to an SSH server (wire v1.4, `ssh_tunnel.cpp`) or a TLS MQTT
+  broker (wire v1.5, `mqtt_link.cpp`); bridges meet it there when no
+  direct network path exists. Both are idle until provisioned over
+  USB and both are compile-time optional (`CC_REMOTE_LINK`,
+  `CC_MQTT_LINK` in `main/Kconfig.projbuild`). Protocol and broker
+  setup live in the wire-protocol spec above.
 
 For the system architecture (how the plugin, bridge, and this firmware
 fit together), see the [plugin repo's README][plugin].
